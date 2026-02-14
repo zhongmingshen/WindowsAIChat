@@ -1,0 +1,58 @@
+# =========================
+# Build outputs
+# =========================
+**/bin/
+**/obj/
+**/dist/
+**/node_modules/
+coverage/
+
+# =========================
+# .NET / MSBuild
+# =========================
+*.rsuser
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+
+# =========================
+# JavaScript / TypeScript
+# =========================
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# =========================
+# IDE / Editor
+# =========================
+.vs/
+.vscode/
+.idea/
+*.code-workspace
+
+# =========================
+# OS / temp
+# =========================
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+*.temp
+
+# =========================
+# Runtime files
+# =========================
+logs/
+*.log
+
+# =========================
+# Local secrets / machine config
+# =========================
+config/settings.json
+
+# Keep sample config tracked
+!config/settings.example.json

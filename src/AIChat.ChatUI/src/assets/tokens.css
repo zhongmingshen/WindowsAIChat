@@ -1,0 +1,242 @@
+/* =====================================================
+   AIChat Design Tokens
+   Based on Claude Code frontend-design Swiss archetype
+   3-Layer Token System
+   ===================================================== */
+
+/* ===== Layer 1: Option Tokens (Raw Values) ===== */
+:root {
+  /* --- Neutrals (Slate) --- */
+  --color-slate-50: #f8fafc;
+  --color-slate-100: #f1f5f9;
+  --color-slate-200: #e2e8f0;
+  --color-slate-300: #cbd5e1;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-600: #475569;
+  --color-slate-700: #334155;
+  --color-slate-800: #1e293b;
+  --color-slate-900: #0f172a;
+  --color-slate-950: #020617;
+
+  /* --- Accent (Sky) --- */
+  --color-sky-400: #38bdf8;
+  --color-sky-500: #0ea5e9;
+  --color-sky-600: #0284c7;
+  --color-sky-700: #0369a1;
+  --color-sky-800: #075985;
+
+  /* --- Feedback --- */
+  --color-emerald-50: #ecfdf5;
+  --color-emerald-500: #10b981;
+  --color-emerald-700: #047857;
+  --color-amber-50: #fffbeb;
+  --color-amber-500: #f59e0b;
+  --color-amber-700: #b45309;
+  --color-red-50: #fef2f2;
+  --color-red-500: #ef4444;
+  --color-red-700: #b91c1c;
+
+  --color-white: #ffffff;
+  --color-black: #000000;
+
+  /* --- Spacing (4px base) --- */
+  --space-0: 0;
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* --- Typography --- */
+  --font-family-display: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-family-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-family-mono: 'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace;
+
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.875rem;
+  --font-size-base: 1rem;
+  --font-size-lg: 1.125rem;
+  --font-size-xl: 1.25rem;
+  --font-size-2xl: 1.5rem;
+  --font-size-3xl: 1.875rem;
+
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+
+  --line-height-tight: 1.25;
+  --line-height-snug: 1.375;
+  --line-height-normal: 1.5;
+  --line-height-relaxed: 1.625;
+
+  --letter-spacing-tight: -0.025em;
+  --letter-spacing-normal: 0;
+  --letter-spacing-wide: 0.025em;
+
+  /* --- Border Radius --- */
+  --radius-none: 0;
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 24px;
+  --radius-full: 9999px;
+
+  /* --- Shadows --- */
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
+  --shadow-inner: inset 0 2px 4px 0 rgb(0 0 0 / 0.05);
+
+  /* --- Animation --- */
+  --duration-instant: 100ms;
+  --duration-fast: 200ms;
+  --duration-normal: 300ms;
+  --duration-slow: 500ms;
+  --duration-slower: 700ms;
+
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-bounce: cubic-bezier(0.68, -0.55, 0.265, 1.55);
+}
+
+/* ===== Layer 2: Decision Tokens (Semantic) ===== */
+
+/* --- Light Theme (default) --- */
+:root,
+[data-theme="light"] {
+  --surface-primary: var(--color-slate-50);
+  --surface-secondary: var(--color-white);
+  --surface-tertiary: var(--color-slate-100);
+  --surface-elevated: var(--color-white);
+  --surface-inverse: var(--color-slate-900);
+
+  --text-primary: var(--color-slate-900);
+  --text-secondary: var(--color-slate-600);
+  --text-tertiary: var(--color-slate-500);
+  --text-muted: var(--color-slate-400);
+  --text-inverse: var(--color-white);
+  --text-link: var(--color-sky-600);
+
+  --interactive-primary: var(--color-sky-600);
+  --interactive-primary-hover: var(--color-sky-700);
+  --interactive-primary-active: var(--color-sky-800);
+
+  --border-primary: var(--color-slate-200);
+  --border-secondary: var(--color-slate-100);
+  --border-focus: var(--color-sky-500);
+  --border-error: var(--color-red-500);
+
+  --success-bg: var(--color-emerald-50);
+  --success-text: var(--color-emerald-700);
+  --warning-bg: var(--color-amber-50);
+  --warning-text: var(--color-amber-700);
+  --error-bg: var(--color-red-50);
+  --error-text: var(--color-red-700);
+
+  --scrollbar-thumb: var(--color-slate-300);
+  --scrollbar-track: transparent;
+
+  --code-bg: var(--color-slate-100);
+  --code-text: var(--color-slate-800);
+}
+
+/* --- Dark Theme --- */
+[data-theme="dark"] {
+  --surface-primary: var(--color-slate-950);
+  --surface-secondary: var(--color-slate-900);
+  --surface-tertiary: var(--color-slate-800);
+  --surface-elevated: var(--color-slate-800);
+  --surface-inverse: var(--color-slate-50);
+
+  --text-primary: var(--color-slate-50);
+  --text-secondary: var(--color-slate-300);
+  --text-tertiary: var(--color-slate-400);
+  --text-muted: var(--color-slate-500);
+  --text-inverse: var(--color-slate-900);
+  --text-link: var(--color-sky-400);
+
+  --interactive-primary: var(--color-sky-500);
+  --interactive-primary-hover: var(--color-sky-400);
+  --interactive-primary-active: var(--color-sky-600);
+
+  --border-primary: var(--color-slate-700);
+  --border-secondary: var(--color-slate-800);
+  --border-focus: var(--color-sky-500);
+  --border-error: var(--color-red-500);
+
+  --success-bg: #064e3b;
+  --success-text: #6ee7b7;
+  --warning-bg: #78350f;
+  --warning-text: #fcd34d;
+  --error-bg: #7f1d1d;
+  --error-text: #fca5a5;
+
+  --scrollbar-thumb: var(--color-slate-600);
+  --scrollbar-track: transparent;
+
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.3), 0 2px 4px -2px rgb(0 0 0 / 0.3);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.3), 0 4px 6px -4px rgb(0 0 0 / 0.3);
+
+  --code-bg: var(--color-slate-800);
+  --code-text: var(--color-slate-200);
+}
+
+/* ===== Layer 3: Component Tokens ===== */
+:root {
+  /* Button */
+  --btn-primary-bg: var(--interactive-primary);
+  --btn-primary-text: var(--text-inverse);
+  --btn-primary-hover-bg: var(--interactive-primary-hover);
+  --btn-primary-active-bg: var(--interactive-primary-active);
+  --btn-radius: var(--radius-lg);
+  --btn-padding-x: var(--space-4);
+  --btn-padding-y: var(--space-2);
+  --btn-padding-x-sm: var(--space-3);
+  --btn-padding-y-sm: var(--space-1-5);
+  --btn-font-weight: var(--font-weight-medium);
+  --btn-font-size: var(--font-size-sm);
+
+  /* Input */
+  --input-bg: var(--surface-secondary);
+  --input-border: var(--border-primary);
+  --input-border-focus: var(--border-focus);
+  --input-radius: var(--radius-lg);
+  --input-padding-x: var(--space-3);
+  --input-padding-y: var(--space-2-5);
+  --input-font-size: var(--font-size-sm);
+
+  /* Message Bubble — User */
+  --msg-user-bg: var(--interactive-primary);
+  --msg-user-text: var(--text-inverse);
+  --msg-user-radius: var(--radius-xl) var(--radius-xl) var(--radius-sm) var(--radius-xl);
+
+  /* Message Bubble — AI */
+  --msg-ai-bg: var(--surface-elevated);
+  --msg-ai-text: var(--text-primary);
+  --msg-ai-border: var(--border-secondary);
+  --msg-ai-radius: var(--radius-xl) var(--radius-xl) var(--radius-xl) var(--radius-sm);
+
+  /* Tool Call Card */
+  --tool-card-bg: var(--surface-tertiary);
+  --tool-card-border: var(--border-primary);
+  --tool-card-radius: var(--radius-lg);
+  --tool-card-padding: var(--space-3);
+
+  /* Scrollbar */
+  --scrollbar-width: 4px;
+}

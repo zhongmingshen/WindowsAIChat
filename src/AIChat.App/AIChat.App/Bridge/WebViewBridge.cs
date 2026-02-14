@@ -1,0 +1,178 @@
+using System;
+using System.Text.Json;
+using System.Threading.Tasks;
+using AIChat.App.Services;
+using Microsoft.Web.WebView2.Wpf;
+
+namespace AIChat.App.Bridge;
+
+/// <summary>
+/// Bidirectional communication bridge between WebView2 (Vue frontend) and C# backend.
+/// Protocol: JSON messages with { type, payload } structure.
+/// </summary>
+public class WebViewBridge
+{
+    private readonly WebView2 _webView;
+    private const int MaxToolResultForUi = 12000;
+    private const int MaxToolArgsForUi = 4000;
+    private static readonly JsonSerializerOptions _bridgeJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    public event EventHandler<BridgeMessage>? MessageReceived;
+
+    public WebViewBridge(WebView2 webView)
+    {
+        _webView = webView;
+    }
+
+    /// <summary>
+    /// Initialize the bridge after WebView2 CoreWebView2 is ready.
+    /// </summary>
+    public void Initialize()
+    {
+        _webView.CoreWebView2.WebMessageReceived += (sender, args) =>
+        {
+            try
+            {
+                var json = args.WebMessageAsJson;
+                var message = JsonSerializer.Deserialize<BridgeMessage>(json, _bridgeJsonOptions);
+
+                if (message == null || string.IsNullOrWhiteSpace(message.Type))
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String)
+                    {
+                        var payload = root.TryGetProperty("payload", out var payloadEl)
+                            ? JsonSerializer.Deserialize<object>(payloadEl.GetRawText(), _bridgeJsonOptions)
+                            : null;
+                        message = new BridgeMessage
+                        {
+                            Type = typeEl.GetString() ?? "",
+                            Payload = payload
+                        };
+                    }
+                }
+
+                if (message != null)
+                {
+                    LocalLogger.Info($"WebViewBridge received type={message.Type}");
+                    System.Diagnostics.Debug.WriteLine($"[Bridge] Received message type: {message.Type}");
+                    MessageReceived?.Invoke(this, message);
+                }
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.Error("Bridge message parse error.", ex);
+                System.Diagnostics.Debug.WriteLine($"Bridge message parse error: {ex.Message}");
+            }
+        };
+    }
+
+    /// <summary>
+    /// Send a message from C# to the Vue frontend.
+    /// </summary>
+    public void Send(string type, object? payload = null)
+    {
+        var message = new BridgeMessage { Type = type, Payload = payload };
+        var json = JsonSerializer.Serialize(message, new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        });
+
+        if (!string.Equals(type, "chat_chunk", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(type, "reasoning_chunk", StringComparison.OrdinalIgnoreCase))
+        {
+            LocalLogger.Info($"WebViewBridge send type={type}, jsonLen={json.Length}");
+        }
+
+        _webView.Dispatcher.BeginInvoke(() =>
+        {
+            _webView.CoreWebView2?.PostWebMessageAsJson(json);
+        });
+    }
+
+    /// <summary>
+    /// Send a streaming chat chunk to the frontend.
+    /// </summary>
+    public void SendChatChunk(string content, bool done)
+    {
+        Send("chat_chunk", new { content, done });
+    }
+
+    /// <summary>
+    /// Send a streaming reasoning/thinking chunk to the frontend.
+    /// </summary>
+    public void SendReasoningChunk(string content, bool done)
+    {
+        Send("reasoning_chunk", new { content, done });
+    }
+
+    /// <summary>
+    /// Notify frontend that a tool call has started.
+    /// </summary>
+    public void SendToolStart(string id, string name, string args)
+    {
+        var uiArgs = args;
+        var truncated = false;
+        var originalLength = args?.Length ?? 0;
+
+        if (!string.IsNullOrEmpty(args) && args.Length > MaxToolArgsForUi)
+        {
+            uiArgs = args[..MaxToolArgsForUi] + "\n...（参数较长，前端展示已截断）";
+            truncated = true;
+        }
+
+        Send("tool_start", new { id, name, args = uiArgs, truncated, originalLength });
+    }
+
+    /// <summary>
+    /// Send tool call result to frontend.
+    /// </summary>
+    public void SendToolResult(string id, string result, bool isError)
+    {
+        var uiResult = result;
+        var truncated = false;
+        var originalLength = result?.Length ?? 0;
+
+        if (!string.IsNullOrEmpty(result) && result.Length > MaxToolResultForUi)
+        {
+            uiResult = result[..MaxToolResultForUi] + "\n...（前端展示已截断，完整结果已在后台会话中保留）";
+            truncated = true;
+        }
+
+        Send("tool_result", new { id, result = uiResult, isError, truncated, originalLength });
+    }
+
+    /// <summary>
+    /// Notify frontend that chat is complete.
+    /// </summary>
+    public void SendChatDone(string messageId)
+    {
+        Send("chat_done", new { messageId });
+    }
+
+    /// <summary>
+    /// Send error message to frontend.
+    /// </summary>
+    public void SendError(string message)
+    {
+        Send("error", new { message });
+    }
+
+    /// <summary>
+    /// Send configuration update to frontend.
+    /// </summary>
+    public void SendConfigUpdate(object config)
+    {
+        Send("config_update", config);
+    }
+}
+
+public class BridgeMessage
+{
+    public string Type { get; set; } = "";
+    public object? Payload { get; set; }
+}

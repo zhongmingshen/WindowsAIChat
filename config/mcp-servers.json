@@ -1,0 +1,54 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "description": "文件系统操作：搜索文件、读取文件内容、列出目录结构、获取文件信息",
+      "command": "node",
+      "args": ["src/mcp-filesystem/dist/index.js"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "file-editor": {
+      "description": "文件编辑操作：创建文件、写入内容、按行替换、按区域替换",
+      "command": "node",
+      "args": ["src/mcp-file-editor/dist/index.js"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "powershell": {
+      "description": "执行 PowerShell 命令：运行系统命令、管理进程、操作文件系统",
+      "command": "node",
+      "args": ["src/mcp-powershell/dist/index.js"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "web-search": {
+      "description": "网络搜索与抓取：通过 SearXNG 搜索引擎查询信息、抓取网页内容",
+      "command": "node",
+      "args": ["src/mcp-web-search/dist/index.js"],
+      "env": {
+        "SEARXNG_URL": "http://localhost:10280"
+      },
+      "enabled": true,
+      "autoStart": false
+    },
+    "window-manager": {
+      "description": "窗口管理：列出窗口、窗口置顶、分屏布局、截图、系统通知、UI自动化",
+      "command": "node",
+      "args": ["src/mcp-window-manager/dist/index.mjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "dev-tools": {
+      "description": "开发工具：运行代码片段、Git版本控制、环境变量管理、API接口测试",
+      "command": "node",
+      "args": ["src/mcp-dev-tools/dist/index.mjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    }
+  }
+}

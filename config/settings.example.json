@@ -1,0 +1,30 @@
+{
+  "ai": {
+    "providers": [
+      {
+        "name": "DeepSeek",
+        "baseUrl": "https://api.deepseek.com",
+        "apiKey": "YOUR_API_KEY_HERE",
+        "model": "deepseek-chat",
+        "isDefault": true
+      }
+    ],
+    "maxToolCallRounds": 40,
+    "vision": {
+      "providerName": "GLM Vision",
+      "apiBase": "https://open.bigmodel.cn/api/paas/v4",
+      "apiKey": "YOUR_GLM_VISION_API_KEY_HERE",
+      "model": "glm-4.5v",
+      "apiPath": "/chat/completions"
+    }
+  },
+  "sidebar": {
+    "width": 400,
+    "mode": "appbar",
+    "theme": "dark"
+  },
+  "searxng": {
+    "url": "http://localhost:8888",
+    "autoStartDocker": true
+  }
+}

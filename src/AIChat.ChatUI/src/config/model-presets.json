@@ -1,0 +1,128 @@
+{
+  "providerPresets": [
+    {
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    },
+    {
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com",
+      "models": [
+        "gpt-5.2-chat",
+        "gpt-5.2",
+        "gpt-5.1",
+        "gpt-4.1",
+        "o4-mini",
+        "o3"
+      ]
+    },
+    {
+      "name": "Zhipu (GLM)",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "models": [
+        "glm-5",
+        "glm-4.7",
+        "glm-4.7-flashx",
+        "glm-4.7-flash",
+        "glm-4.6",
+        "glm-4.5",
+        "glm-4.5-air",
+        "glm-4.5-airx",
+        "glm-4-long"
+      ]
+    },
+    {
+      "name": "DashScope",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode",
+      "models": [
+        "qwen3-max",
+        "qwen-plus",
+        "qwen-flash",
+        "qwen-max",
+        "qwen3-coder-plus",
+        "qwen3-coder-flash"
+      ]
+    },
+    {
+      "name": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api",
+      "models": [
+        "openai/gpt-5.2-chat",
+        "openai/gpt-5.2",
+        "anthropic/claude-sonnet-4.5",
+        "z-ai/glm-5",
+        "qwen/qwen3-max"
+      ]
+    },
+    {
+      "name": "SiliconFlow",
+      "baseUrl": "https://api.siliconflow.cn",
+      "models": [
+        "deepseek-ai/DeepSeek-V3.2",
+        "deepseek-ai/DeepSeek-R1",
+        "Qwen/Qwen3-235B-A22B-Instruct-2507"
+      ]
+    },
+    {
+      "name": "Groq",
+      "baseUrl": "https://api.groq.com/openai",
+      "models": [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "qwen-qwq-32b"
+      ]
+    },
+    {
+      "name": "Ollama (Local)",
+      "baseUrl": "http://localhost:11434",
+      "models": ["qwen3", "deepseek-r1", "llama3.1", "mistral"]
+    }
+  ],
+  "visionPresets": [
+    {
+      "name": "GLM Vision",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "apiPath": "/chat/completions",
+      "models": [
+        "glm-4.6v",
+        "glm-4.6v-flash",
+        "glm-4.5v",
+        "glm-4.1v-thinking-flashx",
+        "glm-4.1v-thinking-flash",
+        "glm-4v-plus-0111",
+        "glm-4v-flash"
+      ]
+    },
+    {
+      "name": "OpenAI Vision",
+      "baseUrl": "https://api.openai.com",
+      "apiPath": "/v1/chat/completions",
+      "models": ["gpt-5-chat", "gpt-5", "gpt-4.1", "gpt-4o", "o4-mini"]
+    },
+    {
+      "name": "DashScope Vision",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode",
+      "apiPath": "/v1/chat/completions",
+      "models": [
+        "qwen3-vl-plus",
+        "qwen3-vl-flash",
+        "qwen-vl-max",
+        "qwen-vl-plus",
+        "qwen-vl-ocr"
+      ]
+    },
+    {
+      "name": "OpenRouter Vision",
+      "baseUrl": "https://openrouter.ai/api",
+      "apiPath": "/v1/chat/completions",
+      "models": [
+        "openai/gpt-4o",
+        "openai/o4-mini",
+        "z-ai/glm-4.6v",
+        "z-ai/glm-4.5v",
+        "qwen/qwen3-vl-32b-instruct"
+      ]
+    }
+  ]
+}
