@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
+using AIChat.App.Services.AIProvider;
 
 namespace AIChat.App.Models;
 
@@ -23,6 +24,9 @@ public class ChatMessage
 
     [JsonPropertyName("toolCallId")]
     public string? ToolCallId { get; set; }
+
+    [JsonPropertyName("images")]
+    public List<ImageAttachment>? Images { get; set; }
 
     [JsonPropertyName("timestamp")]
     public DateTime Timestamp { get; set; } = DateTime.UtcNow;

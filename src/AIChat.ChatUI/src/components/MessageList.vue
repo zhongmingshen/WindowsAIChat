@@ -10,7 +10,8 @@
 
     <!-- Messages -->
     <div v-for="msg in messages" :key="msg.id" class="message-wrapper">
-      <MessageBubble :message="msg" :is-streaming="msg.id === streamingAssistantId" />
+      <MessageBubble :message="msg" :is-streaming="msg.id === streamingAssistantId"
+        @regenerate="(id: string) => $emit('regenerate', id)" />
     </div>
 
     <!-- Loading indicator -->
@@ -33,6 +34,10 @@ const props = defineProps<{
   messages: ChatMessage[]
   isGenerating: boolean
   streamingAssistantId?: string
+}>()
+
+const emit = defineEmits<{
+  regenerate: [messageId: string]
 }>()
 
 const listRef = ref<HTMLElement>()

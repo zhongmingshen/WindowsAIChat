@@ -64,10 +64,13 @@ export function useBridge() {
   }
 
   /**
-   * Send user chat message.
+   * Send user chat message with optional images.
    */
-  function sendMessage(content: string) {
-    send("send_message", { content });
+  function sendMessage(
+    content: string,
+    images?: { data: string; mimeType: string }[],
+  ) {
+    send("send_message", { content, images });
   }
 
   /**
@@ -107,6 +110,14 @@ export function useBridge() {
     send("get_config", {});
   }
 
+  function respondToolConfirm(id: string, approved: boolean) {
+    send("tool_confirm_response", { id, approved });
+  }
+
+  function regenerateMessage(messageId: string) {
+    send("regenerate", { messageId });
+  }
+
   return {
     isWebView,
     send,
@@ -119,5 +130,7 @@ export function useBridge() {
     cancel,
     updateConfig,
     getConfig,
+    respondToolConfirm,
+    regenerateMessage,
   };
 }

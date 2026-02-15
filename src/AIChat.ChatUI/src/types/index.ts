@@ -5,7 +5,13 @@ export interface ChatMessage {
   reasoningContent?: string;
   toolCalls?: ToolCallInfo[];
   toolCallId?: string;
+  images?: ImageAttachment[];
   timestamp: string;
+}
+
+export interface ImageAttachment {
+  data: string; // base64 data (without data: prefix)
+  mimeType: string; // e.g. "image/png", "image/jpeg"
 }
 
 export interface ToolCallInfo {
@@ -13,6 +19,7 @@ export interface ToolCallInfo {
   name: string;
   arguments: string;
   result?: string;
+  stageConclusion?: string;
   isError: boolean;
   status: "pending" | "running" | "success" | "error";
 }
@@ -68,4 +75,11 @@ export interface McpServerSummary {
   toolCount: number;
   toolNames: string[];
   enabled: boolean;
+}
+
+export interface ToolConfirmRequest {
+  id: string;
+  name: string;
+  args: string;
+  riskLevel: "destructive" | "system" | "safe";
 }

@@ -36,6 +36,11 @@ public class McpManagerService : IDisposable
     /// <summary>当前对话中已激活的服务名称（AI 选择后添加）</summary>
     private readonly HashSet<string> _activatedServers = new();
 
+    /// <summary>每个服务器的连续崩溃次数（成功启动后重置）</summary>
+    private readonly ConcurrentDictionary<string, int> _crashCounts = new();
+    private const int MaxAutoRestartRetries = 3;
+    private bool _disposed;
+
     public McpManagerService(string basePath)
     {
         _basePath = basePath;
@@ -110,6 +115,7 @@ public class McpManagerService : IDisposable
             _serverTools[serverName] = tools;
 
             _serverStatus[serverName] = McpServerStatus.Running;
+            _crashCounts[serverName] = 0; // reset on successful start
             LocalLogger.Info($"Server started: {serverName}, tools={tools.Count}");
             Debug.WriteLine($"[McpManager] Server '{serverName}' started with {tools.Count} tools.");
         }
@@ -265,6 +271,7 @@ public class McpManagerService : IDisposable
     public async Task<string> CallToolAsync(string toolName, string argumentsJson, CancellationToken ct = default)
     {
         LocalLogger.Info($"CallToolAsync name={toolName}, argsLen={argumentsJson?.Length ?? 0}");
+        LocalLogger.Debug($"CallToolAsync argsPreview name={toolName}, args={LocalLogger.Preview(argumentsJson, 1200)}");
         // 只在当前对话已激活的服务中查找工具，保证两阶段激活策略
         string? serverName = _activatedServers
             .FirstOrDefault(name => _serverTools.GetValueOrDefault(name, new List<McpToolDefinition>())
@@ -286,6 +293,7 @@ public class McpManagerService : IDisposable
 
         var arguments = JsonSerializer.Deserialize<Dictionary<string, object>>(argumentsJson)
                         ?? new Dictionary<string, object>();
+        LocalLogger.Debug($"CallToolAsync parsedArgsKeys name={toolName}, keys=[{string.Join(",", arguments.Keys)}]");
 
         var request = new JsonRpcRequest
         {
@@ -298,6 +306,7 @@ public class McpManagerService : IDisposable
         };
 
         var response = await SendRequestAsync(connection, request, ct);
+        LocalLogger.Debug($"CallToolAsync rawResponsePreview name={toolName}, response={LocalLogger.Preview(response.GetRawText(), 1500)}");
 
         // Extract content
         if (response.TryGetProperty("content", out var content))
@@ -313,6 +322,7 @@ public class McpManagerService : IDisposable
 
             var isError = response.TryGetProperty("isError", out var errVal) && errVal.GetBoolean();
             var result = sb.ToString().TrimEnd();
+            LocalLogger.Debug($"CallToolAsync contentPreview name={toolName}, isError={isError}, resultPreview={LocalLogger.Preview(result, 1500)}");
             if (isError) throw new Exception(result);
             LocalLogger.Info($"CallToolAsync success name={toolName}, resultLen={result.Length}");
             return result;
@@ -355,6 +365,8 @@ public class McpManagerService : IDisposable
         sb.AppendLine("2. 调用 select_tools 激活对应服务（可一次激活多个）");
         sb.AppendLine("3. 激活后即可使用服务中的具体工具");
         sb.AppendLine("4. 已激活的服务无需重复激活");
+        sb.AppendLine("5. 文档正文提取/转换任务（PDF、Word、Excel、PPT）优先使用 office-automation，不要先走 file_preview/file_attributes/powershell");
+        sb.AppendLine("6. 优先使用非视觉工具（文件系统/文档处理/结构化工具）。图像识别、截图分析、OCR 仅在其他路径不可行时作为兜底");
 
         return sb.ToString();
     }
@@ -489,6 +501,7 @@ public class McpManagerService : IDisposable
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         });
+        LocalLogger.Debug($"SendRequestAsync requestPreview server={conn.Name}, method={request.Method}, id={id}, payload={LocalLogger.Preview(json, 1500)}");
 
         await conn.WriteSemaphore.WaitAsync(ct);
         try
@@ -520,6 +533,7 @@ public class McpManagerService : IDisposable
 
         var result = await tcs.Task;
         LocalLogger.Info($"SendRequestAsync done server={conn.Name}, method={request.Method}, id={id}");
+        LocalLogger.Debug($"SendRequestAsync responsePreview server={conn.Name}, method={request.Method}, id={id}, payload={LocalLogger.Preview(result.GetRawText(), 1500)}");
         return result;
     }
 
@@ -573,6 +587,7 @@ public class McpManagerService : IDisposable
                 {
                     var line = await conn.Process.StandardOutput.ReadLineAsync();
                     if (line == null) break;
+                    LocalLogger.Debug($"[MCP:{conn.Name}:stdout] linePreview={LocalLogger.Preview(line, 1500)}");
 
                     try
                     {
@@ -604,6 +619,7 @@ public class McpManagerService : IDisposable
                     }
                     catch (JsonException ex)
                     {
+                        LocalLogger.Warn($"[MCP:{conn.Name}] JSON parse error linePreview={LocalLogger.Preview(line, 400)}");
                         Debug.WriteLine($"[MCP:{conn.Name}] JSON parse error: {ex.Message}");
                     }
                 }
@@ -614,7 +630,7 @@ public class McpManagerService : IDisposable
             }
             finally
             {
-                // 进程退出后更新状态
+                // Process exited — update status and fail pending requests
                 _serverStatus[conn.Name] = McpServerStatus.Stopped;
                 foreach (var pending in conn.PendingRequests)
                 {
@@ -624,6 +640,12 @@ public class McpManagerService : IDisposable
                     }
                 }
                 LocalLogger.Warn($"MCP reader ended. server={conn.Name}, processExited={conn.Process.HasExited}");
+
+                // Auto-reconnect if server was activated and not intentionally disposed
+                if (!_disposed && _activatedServers.Contains(conn.Name))
+                {
+                    _ = Task.Run(() => TryAutoReconnectAsync(conn.Name));
+                }
             }
         });
     }
@@ -644,8 +666,51 @@ public class McpManagerService : IDisposable
         catch { }
     }
 
+    /// <summary>
+    /// Attempt to auto-reconnect a crashed MCP server with exponential backoff.
+    /// </summary>
+    private async Task TryAutoReconnectAsync(string serverName)
+    {
+        if (_disposed) return;
+
+        var count = _crashCounts.AddOrUpdate(serverName, 1, (_, old) => old + 1);
+
+        if (count > MaxAutoRestartRetries)
+        {
+            LocalLogger.Error($"Auto-reconnect: {serverName} crashed {count} times, giving up.");
+            _serverStatus[serverName] = McpServerStatus.Error;
+            return;
+        }
+
+        var delayMs = (int)Math.Pow(2, count) * 1000; // 2s, 4s, 8s
+        LocalLogger.Warn($"Auto-reconnect: {serverName} crashed (attempt {count}/{MaxAutoRestartRetries}), retrying in {delayMs}ms...");
+        _serverStatus[serverName] = McpServerStatus.Starting;
+
+        await Task.Delay(delayMs);
+        if (_disposed) return;
+
+        try
+        {
+            // Clean up old connection first
+            if (_connections.TryGetValue(serverName, out var oldConn))
+            {
+                _connections.Remove(serverName);
+                KillConnection(oldConn);
+            }
+
+            await EnsureServerRunningAsync(serverName);
+            LocalLogger.Info($"Auto-reconnect: {serverName} successfully restarted.");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error($"Auto-reconnect: {serverName} restart failed.", ex);
+            _serverStatus[serverName] = McpServerStatus.Error;
+        }
+    }
+
     public void Dispose()
     {
+        _disposed = true;
         LocalLogger.Warn("McpManagerService Dispose start.");
         foreach (var conn in _connections.Values)
             KillConnection(conn);

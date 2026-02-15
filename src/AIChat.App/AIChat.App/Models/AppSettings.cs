@@ -84,6 +84,9 @@ public class SidebarSettings
     [JsonPropertyName("mode")]
     public string Mode { get; set; } = "appbar"; // "appbar" | "floating"
 
+    [JsonPropertyName("monitor")]
+    public int Monitor { get; set; } = -1; // -1 = primary, 0-based index
+
     [JsonPropertyName("theme")]
     public string Theme { get; set; } = "system"; // "light" | "dark" | "system"
 

@@ -1,10 +1,17 @@
 <template>
     <div :class="['tool-card', `tool-${status}`]">
-        <div class="tool-header">
+        <div class="tool-header" role="button" tabindex="0" :aria-expanded="expanded" @click="toggleExpand"
+            @keydown.enter.prevent="toggleExpand" @keydown.space.prevent="toggleExpand">
             <span class="tool-icon">{{ statusIcon }}</span>
-            <span class="tool-name">{{ toolCall.name }}</span>
-            <span class="tool-status-text">{{ statusText }}</span>
-            <button class="tool-expand" type="button" @click="toggleExpand">{{ expanded ? '▾' : '▸' }}</button>
+            <div class="tool-main">
+                <div class="tool-main-top">
+                    <span class="tool-name">{{ toolCall.name }}</span>
+                    <span class="tool-status-text">{{ statusText }}</span>
+                </div>
+                <div v-if="toolCall.stageConclusion" class="tool-stage-conclusion">{{ toolCall.stageConclusion }}</div>
+            </div>
+            <button class="tool-expand" type="button" aria-label="展开或收起" @click.stop="toggleExpand">{{ expanded ? '▾' :
+                '▸' }}</button>
         </div>
 
         <div v-if="expanded" class="tool-body">
@@ -18,6 +25,11 @@
             <div v-if="toolCall.result" class="tool-section">
                 <div class="tool-section-label">结果</div>
                 <pre class="tool-json"><code>{{ truncatedResult }}</code></pre>
+            </div>
+
+            <div v-if="toolCall.stageConclusion" class="tool-section">
+                <div class="tool-section-label">阶段结论</div>
+                <pre class="tool-json"><code>{{ toolCall.stageConclusion }}</code></pre>
             </div>
 
             <!-- Error -->
@@ -41,6 +53,7 @@ const expanded = ref(false)
 
 const MAX_RESULT_LENGTH = 4000
 const MAX_ARGUMENTS_LENGTH = 4000
+const MAX_ARGUMENT_PARSE_LENGTH = 20000
 const formattedArgsCache = ref('')
 const truncatedResultCache = ref('')
 
@@ -82,14 +95,20 @@ function buildFormattedArgs() {
         return
     }
 
+    const raw = String(props.toolCall.arguments)
+    if (raw.length > MAX_ARGUMENT_PARSE_LENGTH) {
+        formattedArgsCache.value = raw.slice(0, MAX_ARGUMENTS_LENGTH) + '\n... (参数过长，已截断)'
+        return
+    }
+
     let text: string
     try {
         const obj = typeof props.toolCall.arguments === 'string'
-            ? JSON.parse(props.toolCall.arguments)
+            ? JSON.parse(raw)
             : props.toolCall.arguments
         text = JSON.stringify(obj, null, 2)
     } catch {
-        text = String(props.toolCall.arguments)
+        text = raw
     }
 
     formattedArgsCache.value = text.length > MAX_ARGUMENTS_LENGTH
@@ -179,10 +198,34 @@ function toggleExpand() {
     white-space: nowrap;
 }
 
+.tool-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tool-main-top {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+}
+
 .tool-status-text {
     color: var(--text-tertiary);
     font-size: var(--font-size-xs);
     flex-shrink: 0;
+}
+
+.tool-stage-conclusion {
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .tool-expand {

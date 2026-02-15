@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using WinForms = System.Windows.Forms;
 
 namespace AIChat.App.AppBar;
 
@@ -39,11 +40,28 @@ public class AppBarManager : IDisposable
     [DllImport("user32.dll")]
     private static extern bool MoveWindow(IntPtr hWnd, int x, int y, int width, int height, bool repaint);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool RegisterWindowMessage(string lpString);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern uint RegisterWindowMessage(string lpString);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    private const uint MONITOR_DEFAULTTOPRIMARY = 1;
 
     private const uint ABM_NEW = 0x00;
     private const uint ABM_REMOVE = 0x01;
@@ -69,6 +87,7 @@ public class AppBarManager : IDisposable
     private bool _isRegistered;
     private uint _callbackMessageId;
     private int _appBarWidth;
+    private int _targetMonitorIndex = -1; // -1 = primary
     private HwndSource? _hwndSource;
 
     public bool IsRegistered => _isRegistered;
@@ -81,11 +100,19 @@ public class AppBarManager : IDisposable
     /// <summary>
     /// Register window as an AppBar docked to the right edge of the screen.
     /// </summary>
-    public void Register(int width)
+    public void Register(int width) => Register(width, -1);
+
+    /// <summary>
+    /// Register window as an AppBar docked to the right edge of the specified monitor.
+    /// </summary>
+    /// <param name="width">Width in WPF units</param>
+    /// <param name="monitorIndex">Monitor index (0-based). -1 for primary monitor.</param>
+    public void Register(int width, int monitorIndex)
     {
         if (_isRegistered) return;
 
         _appBarWidth = width;
+        _targetMonitorIndex = monitorIndex;
         _hwnd = new WindowInteropHelper(_window).Handle;
 
         // Register for callback messages
@@ -148,15 +175,19 @@ public class AppBarManager : IDisposable
         double dpiScaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
         double dpiScaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
 
-        int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-        int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+        // Get the target monitor's bounds
+        var monitorBounds = GetTargetMonitorBounds();
+        int monLeft = monitorBounds.Left;
+        int monTop = monitorBounds.Top;
+        int monRight = monitorBounds.Right;
+        int monBottom = monitorBounds.Bottom;
 
         int physicalWidth = (int)(_appBarWidth * dpiScaleX);
 
-        abd.rc.Left = screenWidth - physicalWidth;
-        abd.rc.Top = 0;
-        abd.rc.Right = screenWidth;
-        abd.rc.Bottom = screenHeight;
+        abd.rc.Left = monRight - physicalWidth;
+        abd.rc.Top = monTop;
+        abd.rc.Right = monRight;
+        abd.rc.Bottom = monBottom;
 
         // Query position (system adjusts for other AppBars)
         SHAppBarMessage(ABM_QUERYPOS, ref abd);
@@ -225,11 +256,67 @@ public class AppBarManager : IDisposable
 
     private uint RegisterCallbackMessage()
     {
-        // Use a unique message name for our AppBar
-        string msgName = "AIChat_AppBarMessage_" + _hwnd.ToString();
-        // RegisterWindowMessage is actually in user32 and returns uint
-        // We use a simpler approach: WM_USER + custom offset
-        return 0x0400 + 100; // WM_USER + 100
+        // Use RegisterWindowMessage to get a system-wide unique message ID.
+        // This avoids conflicts with other WM_USER-based messages.
+        string msgName = "AIChat_AppBarCallback_" + _hwnd.ToString();
+        uint msgId = RegisterWindowMessage(msgName);
+        if (msgId == 0)
+        {
+            // Fallback to WM_USER + 100 if RegisterWindowMessage fails
+            System.Diagnostics.Debug.WriteLine("RegisterWindowMessage failed, falling back to WM_USER+100");
+            return 0x0400 + 100;
+        }
+        return msgId;
+    }
+
+    /// <summary>
+    /// Get the pixel bounds of the target monitor.
+    /// Returns working area (excludes taskbar) for the selected monitor.
+    /// </summary>
+    private RECT GetTargetMonitorBounds()
+    {
+        var screens = WinForms.Screen.AllScreens;
+
+        WinForms.Screen targetScreen;
+        if (_targetMonitorIndex >= 0 && _targetMonitorIndex < screens.Length)
+        {
+            targetScreen = screens[_targetMonitorIndex];
+        }
+        else
+        {
+            // Default: use the monitor the window is currently on, or primary
+            if (_hwnd != IntPtr.Zero)
+            {
+                var hMonitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTOPRIMARY);
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (GetMonitorInfo(hMonitor, ref mi))
+                {
+                    return mi.rcWork;
+                }
+            }
+            targetScreen = WinForms.Screen.PrimaryScreen!;
+        }
+
+        var wa = targetScreen.WorkingArea;
+        return new RECT
+        {
+            Left = wa.Left,
+            Top = wa.Top,
+            Right = wa.Right,
+            Bottom = wa.Bottom
+        };
+    }
+
+    /// <summary>
+    /// Move AppBar to a different monitor.
+    /// </summary>
+    public void MoveToMonitor(int monitorIndex)
+    {
+        _targetMonitorIndex = monitorIndex;
+        if (_isRegistered)
+        {
+            SetAppBarPosition();
+        }
     }
 
     public void Dispose()

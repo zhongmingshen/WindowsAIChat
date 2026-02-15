@@ -3,6 +3,7 @@ import { useBridge } from "./useBridge";
 import type {
   ChatMessage,
   ToolCallInfo,
+  ToolConfirmRequest,
   AppConfig,
   ConversationSummary,
 } from "@/types";
@@ -17,6 +18,7 @@ export function useChat() {
   const streamingAssistantId = ref("");
   const conversationSummaries = ref<ConversationSummary[]>([]);
   const selectedConversationId = ref("");
+  const pendingConfirmation = ref<ToolConfirmRequest | null>(null);
   const config = reactive<AppConfig>({
     theme: "dark",
     mode: "appbar",
@@ -74,7 +76,24 @@ export function useChat() {
     if (!text) return 0;
     const cleaned = text.trim();
     if (!cleaned) return 0;
-    return Math.max(1, Math.ceil(cleaned.length / 2));
+
+    // Better estimation: CJK chars ≈ 1.5 tokens each, ASCII ≈ 4 chars per token
+    let cjk = 0;
+    let other = 0;
+    for (const ch of cleaned) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (
+        (code >= 0x2e80 && code <= 0x9fff) ||
+        (code >= 0xac00 && code <= 0xd7af) ||
+        (code >= 0xf900 && code <= 0xfaff) ||
+        (code >= 0xff00 && code <= 0xffef)
+      ) {
+        cjk++;
+      } else {
+        other++;
+      }
+    }
+    return Math.max(1, Math.ceil(cjk * 1.5 + other / 4));
   }
 
   const sessionTokenUsage = computed(() => {
@@ -192,7 +211,82 @@ export function useChat() {
 
   function scheduleStreamFlush() {
     if (streamFlushTimer !== null) return;
-    streamFlushTimer = window.setTimeout(flushStreamDeltas, 33);
+    streamFlushTimer = window.setTimeout(flushStreamDeltas, 16);
+  }
+
+  function beginNextAssistantSegment() {
+    flushStreamDeltas();
+    currentAssistantId = "";
+    streamingAssistantId.value = "";
+    currentStreamContent.value = "";
+    currentReasoningContent.value = "";
+    pendingChatDelta = "";
+    pendingReasoningDelta = "";
+    if (streamFlushTimer !== null) {
+      window.clearTimeout(streamFlushTimer);
+      streamFlushTimer = null;
+    }
+  }
+
+  function buildStageConclusion(
+    toolName: string,
+    result: string,
+    isError: boolean,
+  ): string {
+    const raw = (result || "").trim();
+    if (!raw) {
+      return isError
+        ? `阶段结论：${toolName} 执行失败（无详细错误信息）。`
+        : `阶段结论：${toolName} 执行完成。`;
+    }
+
+    let summary = "";
+
+    try {
+      const parsed = JSON.parse(raw) as {
+        content?: string;
+        metadata?: { returnedSlides?: number[]; hasMore?: boolean };
+      };
+
+      if (typeof parsed?.content === "string" && parsed.content.trim()) {
+        summary = parsed.content.trim();
+      }
+
+      if (toolName === "ppt_extract" && parsed?.metadata) {
+        const returnedCount = Array.isArray(parsed.metadata.returnedSlides)
+          ? parsed.metadata.returnedSlides.length
+          : undefined;
+        const hasMore = parsed.metadata.hasMore;
+        const hint = [
+          returnedCount !== undefined ? `已读取 ${returnedCount} 页` : "",
+          hasMore === true ? "仍有后续分页" : hasMore === false ? "已读完" : "",
+        ]
+          .filter(Boolean)
+          .join("，");
+        if (hint) {
+          summary = summary ? `${hint}。${summary}` : hint;
+        }
+      }
+    } catch {
+      summary = "";
+    }
+
+    if (!summary) {
+      const lines = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .filter((line) => !/^\{\s*$|^\}\s*$/.test(line));
+      summary = lines[0] || raw;
+    }
+
+    summary = summary.replace(/\s+/g, " ").trim();
+    if (summary.length > 180) {
+      summary = `${summary.slice(0, 180)}...`;
+    }
+
+    const prefix = isError ? "阶段结论（失败）" : "阶段结论";
+    return `${prefix}：${summary}`;
   }
 
   function upsertConversationList(
@@ -215,18 +309,6 @@ export function useChat() {
         (payload: { content: string; done: boolean }) => {
           if (payload.done) {
             flushStreamDeltas();
-            // Finalize the streaming message
-            if (currentStreamContent.value) {
-              const lastMsg = messages.value[messages.value.length - 1];
-              if (
-                lastMsg?.role === "assistant" &&
-                lastMsg.id === currentAssistantId
-              ) {
-                lastMsg.content = currentStreamContent.value;
-              }
-            }
-
-            resetRoundStreamState();
             return;
           }
 
@@ -277,17 +359,6 @@ export function useChat() {
         (payload: { content: string; done: boolean }) => {
           if (payload.done) {
             flushStreamDeltas();
-            if (currentReasoningContent.value) {
-              const lastMsg = messages.value[messages.value.length - 1];
-              if (
-                lastMsg?.role === "assistant" &&
-                lastMsg.id === currentAssistantId
-              ) {
-                lastMsg.reasoningContent = currentReasoningContent.value;
-              }
-            }
-
-            resetRoundStreamState();
             return;
           }
 
@@ -302,9 +373,16 @@ export function useChat() {
       bridge.onMessage(
         "tool_result",
         (payload: { id: string; result: string; isError: boolean }) => {
+          let conclusion = "";
           const toolCall = activeToolCalls.value.get(payload.id);
           if (toolCall) {
+            conclusion = buildStageConclusion(
+              toolCall.name,
+              payload.result,
+              payload.isError,
+            );
             toolCall.result = payload.result;
+            toolCall.stageConclusion = conclusion;
             toolCall.isError = payload.isError;
             toolCall.status = payload.isError ? "error" : "success";
           }
@@ -313,12 +391,23 @@ export function useChat() {
           for (const msg of messages.value) {
             const tc = msg.toolCalls?.find((t) => t.id === payload.id);
             if (tc) {
+              if (!conclusion) {
+                conclusion = buildStageConclusion(
+                  tc.name,
+                  payload.result,
+                  payload.isError,
+                );
+              }
               tc.result = payload.result;
+              tc.stageConclusion = conclusion;
               tc.isError = payload.isError;
               tc.status = payload.isError ? "error" : "success";
               break;
             }
           }
+
+          // 每次工具调用结束后切分流式段落，避免后续思维链继续追加到首条 assistant 消息
+          beginNextAssistantSegment();
         },
       ),
     );
@@ -327,6 +416,16 @@ export function useChat() {
     cleanups.push(
       bridge.onMessage("chat_done", () => {
         flushStreamDeltas();
+        if (currentAssistantId) {
+          const existing = messages.value.find(
+            (m) => m.id === currentAssistantId,
+          );
+          if (existing?.role === "assistant") {
+            existing.content = currentStreamContent.value || existing.content;
+            existing.reasoningContent =
+              currentReasoningContent.value || existing.reasoningContent;
+          }
+        }
         isGenerating.value = false;
         resetRoundStreamState();
         activeToolCalls.value.clear();
@@ -339,6 +438,13 @@ export function useChat() {
         flushStreamDeltas();
         isGenerating.value = false;
         resetRoundStreamState();
+      }),
+    );
+
+    // Handle tool confirmation request
+    cleanups.push(
+      bridge.onMessage("tool_confirm", (payload: ToolConfirmRequest) => {
+        pendingConfirmation.value = payload;
       }),
     );
 
@@ -463,7 +569,10 @@ export function useChat() {
     cleanups.forEach((fn) => fn());
   });
 
-  function sendMessage(content: string) {
+  function sendMessage(
+    content: string,
+    images?: { data: string; mimeType: string }[],
+  ) {
     if (!content.trim() || isGenerating.value) return;
 
     // Add user message to UI immediately
@@ -471,6 +580,7 @@ export function useChat() {
       id: "msg-" + Date.now(),
       role: "user",
       content: content.trim(),
+      images: images?.length ? images : undefined,
       timestamp: new Date().toISOString(),
     });
 
@@ -478,7 +588,7 @@ export function useChat() {
     resetRoundStreamState();
 
     // Send to backend
-    bridge.sendMessage(content.trim());
+    bridge.sendMessage(content.trim(), images);
   }
 
   function cancelGeneration() {
@@ -515,6 +625,124 @@ export function useChat() {
     }
   }
 
+  function respondToolConfirm(id: string, approved: boolean) {
+    bridge.respondToolConfirm(id, approved);
+    pendingConfirmation.value = null;
+  }
+
+  function regenerateMessage(messageId: string) {
+    if (isGenerating.value) return;
+
+    // Find the message and remove it and all subsequent messages from UI
+    const idx = messages.value.findIndex((m) => m.id === messageId);
+    if (idx >= 0) {
+      messages.value.splice(idx);
+    }
+
+    isGenerating.value = true;
+    resetRoundStreamState();
+    bridge.regenerateMessage(messageId);
+  }
+
+  // ─── Export ─────────────────────────────────────────────────────
+
+  function exportAsMarkdown(): string {
+    const lines: string[] = [];
+    const title =
+      conversationSummaries.value.find(
+        (c) => c.id === selectedConversationId.value,
+      )?.title || "对话";
+    lines.push(`# ${title}\n`);
+
+    for (const msg of messages.value) {
+      if (msg.role === "system") continue;
+
+      if (msg.role === "user") {
+        lines.push(`## 🧑 用户\n`);
+        if (msg.content) lines.push(msg.content);
+      } else if (msg.role === "assistant") {
+        lines.push(`## 🤖 助手\n`);
+        if (msg.reasoningContent) {
+          lines.push(`<details><summary>思考过程</summary>\n`);
+          lines.push(msg.reasoningContent);
+          lines.push(`\n</details>\n`);
+        }
+        if (msg.content) lines.push(msg.content);
+        if (msg.toolCalls?.length) {
+          lines.push(`\n### 工具调用\n`);
+          for (const tc of msg.toolCalls) {
+            lines.push(`**${tc.name}** (${tc.status})`);
+            lines.push("```json");
+            lines.push(tc.arguments);
+            lines.push("```");
+            if (tc.result) {
+              lines.push(`<details><summary>结果</summary>\n`);
+              lines.push("```");
+              lines.push(
+                tc.result.length > 2000
+                  ? tc.result.slice(0, 2000) + "\n...(truncated)"
+                  : tc.result,
+              );
+              lines.push("```");
+              lines.push(`</details>`);
+            }
+          }
+        }
+      } else if (msg.role === "tool") {
+        // tool results are usually shown inline with tool calls
+        continue;
+      }
+      lines.push("");
+    }
+
+    return lines.join("\n");
+  }
+
+  function exportAsJson(): string {
+    const exportData = {
+      title:
+        conversationSummaries.value.find(
+          (c) => c.id === selectedConversationId.value,
+        )?.title || "对话",
+      exportedAt: new Date().toISOString(),
+      messages: messages.value.map((m) => ({
+        role: m.role,
+        content: m.content,
+        reasoningContent: m.reasoningContent,
+        toolCalls: m.toolCalls?.map((tc) => ({
+          name: tc.name,
+          arguments: tc.arguments,
+          result: tc.result,
+          status: tc.status,
+        })),
+        timestamp: m.timestamp,
+      })),
+    };
+    return JSON.stringify(exportData, null, 2);
+  }
+
+  function downloadExport(format: "markdown" | "json") {
+    const content = format === "markdown" ? exportAsMarkdown() : exportAsJson();
+    const ext = format === "markdown" ? "md" : "json";
+    const mimeType =
+      format === "markdown" ? "text/markdown" : "application/json";
+    const title =
+      conversationSummaries.value.find(
+        (c) => c.id === selectedConversationId.value,
+      )?.title || "对话";
+    const filename = `${title}_${new Date().toISOString().slice(0, 10)}.${ext}`;
+
+    const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
   return {
     messages,
     isGenerating,
@@ -524,6 +752,7 @@ export function useChat() {
     config,
     conversationSummaries,
     selectedConversationId,
+    pendingConfirmation,
     sessionTokenUsage,
     sessionTokenLimit,
     sessionTokenUsageText,
@@ -533,5 +762,8 @@ export function useChat() {
     loadConversation,
     deleteConversation,
     applyTheme,
+    respondToolConfirm,
+    regenerateMessage,
+    downloadExport,
   };
 }

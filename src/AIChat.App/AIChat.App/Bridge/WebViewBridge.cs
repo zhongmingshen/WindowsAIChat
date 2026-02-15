@@ -59,6 +59,7 @@ public class WebViewBridge
                 if (message != null)
                 {
                     LocalLogger.Info($"WebViewBridge received type={message.Type}");
+                    LocalLogger.Debug($"WebViewBridge received payloadPreview type={message.Type}, payload={LocalLogger.Preview(JsonSerializer.Serialize(message.Payload), 600)}");
                     System.Diagnostics.Debug.WriteLine($"[Bridge] Received message type: {message.Type}");
                     MessageReceived?.Invoke(this, message);
                 }
@@ -86,6 +87,11 @@ public class WebViewBridge
             !string.Equals(type, "reasoning_chunk", StringComparison.OrdinalIgnoreCase))
         {
             LocalLogger.Info($"WebViewBridge send type={type}, jsonLen={json.Length}");
+            LocalLogger.Debug($"WebViewBridge send payloadPreview type={type}, payload={LocalLogger.Preview(json, 900)}");
+        }
+        else
+        {
+            LocalLogger.Debug($"WebViewBridge send streaming type={type}, contentLen={ExtractContentLength(payload)}, done={ExtractDoneFlag(payload)}");
         }
 
         _webView.Dispatcher.BeginInvoke(() =>
@@ -125,7 +131,21 @@ public class WebViewBridge
             truncated = true;
         }
 
+        LocalLogger.Debug($"WebViewBridge tool_start id={id}, name={name}, argLen={originalLength}, uiArgLen={uiArgs?.Length ?? 0}, truncated={truncated}, argPreview={LocalLogger.Preview(args, 900)}");
+
         Send("tool_start", new { id, name, args = uiArgs, truncated, originalLength });
+    }
+
+    /// <summary>
+    /// Request user confirmation before executing a dangerous tool.
+    /// </summary>
+    public void SendToolConfirm(string id, string name, string args, string riskLevel)
+    {
+        var uiArgs = args;
+        if (!string.IsNullOrEmpty(args) && args.Length > MaxToolArgsForUi)
+            uiArgs = args[..MaxToolArgsForUi] + "\n...(truncated)";
+        LocalLogger.Info($"WebViewBridge tool_confirm id={id}, name={name}, risk={riskLevel}");
+        Send("tool_confirm", new { id, name, args = uiArgs, riskLevel });
     }
 
     /// <summary>
@@ -143,7 +163,46 @@ public class WebViewBridge
             truncated = true;
         }
 
+        LocalLogger.Debug($"WebViewBridge tool_result id={id}, isError={isError}, resultLen={originalLength}, uiResultLen={uiResult?.Length ?? 0}, truncated={truncated}, resultPreview={LocalLogger.Preview(result, 1200)}");
+
         Send("tool_result", new { id, result = uiResult, isError, truncated, originalLength });
+    }
+
+    private static int ExtractContentLength(object? payload)
+    {
+        if (payload == null) return 0;
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.String)
+            {
+                return contentEl.GetString()?.Length ?? 0;
+            }
+        }
+        catch
+        {
+        }
+        return 0;
+    }
+
+    private static bool ExtractDoneFlag(object? payload)
+    {
+        if (payload == null) return false;
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("done", out var doneEl) &&
+                (doneEl.ValueKind == JsonValueKind.True || doneEl.ValueKind == JsonValueKind.False))
+            {
+                return doneEl.GetBoolean();
+            }
+        }
+        catch
+        {
+        }
+        return false;
     }
 
     /// <summary>

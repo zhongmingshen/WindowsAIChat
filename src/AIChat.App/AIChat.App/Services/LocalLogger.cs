@@ -16,6 +16,10 @@ public static class LocalLogger
     private static readonly AutoResetEvent _signal = new(false);
     private static bool _workerStarted;
 
+    // Log rotation settings
+    private const long MaxLogFileSize = 10 * 1024 * 1024; // 10 MB
+    private const int MaxLogFileCount = 5;                 // keep up to 5 rotated files
+
     public static string LogFilePath => _logFilePath;
 
     public static void Initialize(string basePath)
@@ -32,6 +36,7 @@ public static class LocalLogger
     }
 
     public static void Info(string message) => Write("INFO", message);
+    public static void Debug(string message) => Write("DEBUG", message);
     public static void Warn(string message) => Write("WARN", message);
     public static void Error(string message, Exception? ex = null)
     {
@@ -96,6 +101,7 @@ public static class LocalLogger
         try
         {
             File.AppendAllText(_logFilePath, sb.ToString());
+            RotateIfNeeded();
         }
         catch
         {
@@ -110,5 +116,38 @@ public static class LocalLogger
         {
             // swallow debug output failures
         }
+    }
+
+    private static void RotateIfNeeded()
+    {
+        try
+        {
+            var fi = new FileInfo(_logFilePath);
+            if (!fi.Exists || fi.Length < MaxLogFileSize) return;
+
+            // Shift existing rotated logs: .4 → delete, .3 → .4, .2 → .3, .1 → .2
+            for (int i = MaxLogFileCount - 1; i >= 1; i--)
+            {
+                var src = $"{_logFilePath}.{i}";
+                var dst = $"{_logFilePath}.{i + 1}";
+                if (File.Exists(dst)) File.Delete(dst);
+                if (File.Exists(src)) File.Move(src, dst);
+            }
+
+            // Current log → .1
+            File.Move(_logFilePath, $"{_logFilePath}.1");
+        }
+        catch
+        {
+            // swallow rotation failures
+        }
+    }
+
+    public static string Preview(string? text, int maxLen = 800)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var normalized = text.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (normalized.Length <= maxLen) return normalized;
+        return $"{normalized[..maxLen]}... (truncated, total={normalized.Length})";
     }
 }

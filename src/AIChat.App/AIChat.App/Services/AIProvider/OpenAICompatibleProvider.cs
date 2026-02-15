@@ -233,10 +233,26 @@ public class OpenAICompatibleProvider : IAIProvider, IDisposable
         var promptParts = new List<string>();
         foreach (var msg in messages)
         {
-            if (string.IsNullOrWhiteSpace(msg.Content)) continue;
+            if (msg.Content == null) continue;
             if (msg.Role != "user" && msg.Role != "assistant") continue;
 
-            var content = msg.Content!.Trim();
+            // Content can be string or List<object> (multimodal); extract text only
+            var contentStr = msg.Content is string s ? s : null;
+            if (contentStr == null && msg.Content is System.Collections.IEnumerable parts)
+            {
+                // Multimodal content: extract text parts
+                foreach (var part in parts)
+                {
+                    if (part is Dictionary<string, object> dict && dict.TryGetValue("text", out var textVal))
+                    {
+                        contentStr = textVal?.ToString();
+                        break;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(contentStr)) continue;
+            var content = contentStr.Trim();
             if (content.Length > 400) content = content[..400];
             promptParts.Add($"{msg.Role}: {content}");
             if (promptParts.Count >= 4) break;

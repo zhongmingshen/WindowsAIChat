@@ -178,30 +178,135 @@ public class ConversationManager
     }
 
     /// <summary>
+    /// Estimate token count for a piece of text.
+    /// Uses a heuristic: CJK characters ≈ 1.5 tokens each, ASCII ≈ 4 chars per token.
+    /// </summary>
+    private static int EstimateTokenCount(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+
+        int cjkChars = 0;
+        int otherChars = 0;
+        foreach (var ch in text)
+        {
+            // CJK Unified Ideographs, CJK Extension A, Hangul, Hiragana, Katakana, etc.
+            if (ch >= 0x2E80 && ch <= 0x9FFF || ch >= 0xAC00 && ch <= 0xD7AF ||
+                ch >= 0xF900 && ch <= 0xFAFF || ch >= 0xFF00 && ch <= 0xFFEF)
+            {
+                cjkChars++;
+            }
+            else
+            {
+                otherChars++;
+            }
+        }
+
+        // CJK: ~1.5 tokens per char; ASCII/Latin: ~4 chars per token
+        return (int)(cjkChars * 1.5) + (otherChars / 4) + 1;
+    }
+
+    /// <summary>
+    /// Estimate tokens for a message including tool calls.
+    /// </summary>
+    private static int EstimateMessageTokens(ChatMessage m)
+    {
+        int tokens = EstimateTokenCount(m.Content);
+        if (m.ToolCalls != null)
+        {
+            foreach (var t in m.ToolCalls)
+            {
+                tokens += EstimateTokenCount(t.Arguments) + EstimateTokenCount(t.Result);
+            }
+        }
+        return tokens;
+    }
+
+    /// <summary>
     /// Get messages for API call, with context window management.
     /// Truncates old messages if estimated token count exceeds limit.
+    /// Preserves tool message pairing (assistant with tool_calls + corresponding tool results).
     /// </summary>
     public List<ChatMessage> GetMessagesForApi(int maxTokenEstimate = 100000)
     {
         var messages = _current.Messages.ToList();
 
-        // Rough token estimation: ~4 chars per token
-        int totalChars = messages.Sum(m => (m.Content?.Length ?? 0) + (m.ToolCalls?.Sum(t => t.Arguments.Length + (t.Result?.Length ?? 0)) ?? 0));
-        int estimatedTokens = totalChars / 4;
+        int estimatedTokens = messages.Sum(EstimateMessageTokens);
         var originalCount = messages.Count;
         var originalTokens = estimatedTokens;
 
         // If over 80% of limit, trim oldest messages (keep system prompt if any)
+        // Must preserve tool call pairing: if we remove an assistant message with ToolCalls,
+        // we must also remove the following tool-role messages that correspond to those calls.
+        // Conversely, if we remove a tool-role message, we should remove its parent assistant message.
         while (estimatedTokens > maxTokenEstimate * 0.8 && messages.Count > 2)
         {
             var firstNonSystem = messages.FindIndex(m => m.Role != "system");
-            if (firstNonSystem >= 0 && firstNonSystem < messages.Count - 1)
+            if (firstNonSystem < 0 || firstNonSystem >= messages.Count - 1) break;
+
+            var target = messages[firstNonSystem];
+            int removedTokens = EstimateMessageTokens(target);
+
+            // If it's an assistant message with tool calls, also remove the paired tool responses
+            if (target.Role == "assistant" && target.ToolCalls is { Count: > 0 })
             {
-                var removed = messages[firstNonSystem];
+                var toolCallIds = new HashSet<string>(target.ToolCalls.Select(t => t.Id));
                 messages.RemoveAt(firstNonSystem);
-                estimatedTokens -= (removed.Content?.Length ?? 0) / 4;
+
+                // Remove subsequent tool messages that belong to this assistant message
+                while (firstNonSystem < messages.Count &&
+                       messages[firstNonSystem].Role == "tool" &&
+                       messages[firstNonSystem].ToolCallId != null &&
+                       toolCallIds.Contains(messages[firstNonSystem].ToolCallId!))
+                {
+                    removedTokens += EstimateMessageTokens(messages[firstNonSystem]);
+                    messages.RemoveAt(firstNonSystem);
+                }
             }
-            else break;
+            // If it's a tool result message, find and remove its parent assistant message too
+            else if (target.Role == "tool" && target.ToolCallId != null)
+            {
+                // Find the preceding assistant message with matching tool call
+                var parentIdx = -1;
+                for (int i = firstNonSystem - 1; i >= 0; i--)
+                {
+                    if (messages[i].Role == "assistant" && messages[i].ToolCalls != null &&
+                        messages[i].ToolCalls!.Any(t => t.Id == target.ToolCallId))
+                    {
+                        parentIdx = i;
+                        break;
+                    }
+                }
+
+                if (parentIdx >= 0)
+                {
+                    var parent = messages[parentIdx];
+                    var toolCallIds = new HashSet<string>(parent.ToolCalls!.Select(t => t.Id));
+                    removedTokens = EstimateMessageTokens(parent);
+                    messages.RemoveAt(parentIdx);
+
+                    // Remove all tool messages paired with this assistant
+                    for (int i = messages.Count - 1; i >= 0; i--)
+                    {
+                        if (messages[i].Role == "tool" && messages[i].ToolCallId != null &&
+                            toolCallIds.Contains(messages[i].ToolCallId!))
+                        {
+                            removedTokens += EstimateMessageTokens(messages[i]);
+                            messages.RemoveAt(i);
+                        }
+                    }
+                }
+                else
+                {
+                    // Orphan tool message, just remove it
+                    messages.RemoveAt(firstNonSystem);
+                }
+            }
+            else
+            {
+                messages.RemoveAt(firstNonSystem);
+            }
+
+            estimatedTokens -= removedTokens;
         }
 
         if (messages.Count != originalCount)

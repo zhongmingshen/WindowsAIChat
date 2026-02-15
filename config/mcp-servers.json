@@ -35,7 +35,7 @@
       "autoStart": false
     },
     "window-manager": {
-      "description": "窗口管理：列出窗口、窗口置顶、分屏布局、截图、系统通知、UI自动化",
+      "description": "窗口管理：列出窗口、窗口置顶、分屏布局、系统通知、UI自动化；非AI OCR文本定位优先，AI视觉分析仅兜底",
       "command": "node",
       "args": ["src/mcp-window-manager/dist/index.mjs"],
       "env": {},
@@ -46,6 +46,30 @@
       "description": "开发工具：运行代码片段、Git版本控制、环境变量管理、API接口测试",
       "command": "node",
       "args": ["src/mcp-dev-tools/dist/index.mjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "office-automation": {
+      "description": "办公文档处理：PDF提取合并分割、Excel读取筛选、Word提取、PPT提取、文档格式转换",
+      "command": "node",
+      "args": ["src/mcp-office-automation/dist/index.cjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "browser": {
+      "description": "浏览器自动化：打开网页、导航、点击、输入、截图、提取内容（基于Playwright）",
+      "command": "node",
+      "args": ["src/mcp-browser/dist/index.mjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
+    },
+    "system-tools": {
+      "description": "系统工具：定时任务管理、系统音量控制、文字转语音、媒体播放控制",
+      "command": "node",
+      "args": ["src/mcp-system-tools/dist/index.mjs"],
       "env": {},
       "enabled": true,
       "autoStart": false

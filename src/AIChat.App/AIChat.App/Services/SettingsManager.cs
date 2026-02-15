@@ -85,7 +85,7 @@ public class SettingsManager
         if (!File.Exists(_settingsPath) && File.Exists(templateSettings))
         {
             var json = await File.ReadAllTextAsync(templateSettings);
-            await File.WriteAllTextAsync(_settingsPath, json);
+            await AtomicWriteAsync(_settingsPath, json);
             LocalLogger.Info($"Initialized settings from template: {templateSettings}");
         }
 
@@ -104,7 +104,7 @@ public class SettingsManager
             else if (File.Exists(templateMcp))
             {
                 var json = await File.ReadAllTextAsync(templateMcp);
-                await File.WriteAllTextAsync(_mcpServersPath, json);
+                await AtomicWriteAsync(_mcpServersPath, json);
                 LocalLogger.Info($"Initialized MCP config from template: {templateMcp}");
             }
         }
@@ -273,7 +273,7 @@ public class SettingsManager
         if (dir != null) Directory.CreateDirectory(dir);
 
         var json = JsonSerializer.Serialize(Settings, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(_settingsPath, json);
+        await AtomicWriteAsync(_settingsPath, json);
         LocalLogger.Info($"SaveSettingsAsync wrote {_settingsPath}");
     }
 
@@ -283,8 +283,29 @@ public class SettingsManager
         if (dir != null) Directory.CreateDirectory(dir);
 
         var json = JsonSerializer.Serialize(McpConfig, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(_mcpServersPath, json);
+        await AtomicWriteAsync(_mcpServersPath, json);
         LocalLogger.Info($"SaveMcpConfigAsync wrote {_mcpServersPath}, serverCount={McpConfig.Servers.Count}");
+    }
+
+    /// <summary>
+    /// Write file atomically: write to a temp file first, then rename to target.
+    /// This prevents file corruption if the process is interrupted during write.
+    /// </summary>
+    private static async Task AtomicWriteAsync(string targetPath, string content)
+    {
+        var tempPath = targetPath + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, content);
+            // File.Move with overwrite is atomic on NTFS
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            // Clean up temp file on failure
+            try { File.Delete(tempPath); } catch { }
+            throw;
+        }
     }
 
     public void SetSettings(AppSettings settings)

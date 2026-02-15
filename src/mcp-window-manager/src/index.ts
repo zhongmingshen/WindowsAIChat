@@ -2,7 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "child_process";
-import { readFile } from "fs/promises";
+import { mkdtemp, readFile, rm } from "fs/promises";
+import os from "os";
 import path from "path";
 
 function log(level: "INFO" | "WARN" | "ERROR", message: string) {
@@ -37,14 +38,47 @@ interface PsResult {
   timedOut: boolean;
 }
 
+const DPI_AWARENESS_PREAMBLE = String.raw`
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class DpiAwarenessHelper {
+  [DllImport("Shcore.dll")]
+  private static extern int SetProcessDpiAwareness(int awareness);
+
+  [DllImport("user32.dll")]
+  private static extern bool SetProcessDPIAware();
+
+  public static void Enable() {
+    try {
+      // PROCESS_PER_MONITOR_DPI_AWARE = 2
+      int hr = SetProcessDpiAwareness(2);
+      if (hr == 0) return;
+    } catch {
+      // Ignore and fallback.
+    }
+
+    try {
+      SetProcessDPIAware();
+    } catch {
+      // Best effort only.
+    }
+  }
+}
+"@ -ErrorAction SilentlyContinue
+
+[DpiAwarenessHelper]::Enable()
+`;
+
 function executePowerShell(
   command: string,
   timeout: number = DEFAULT_TIMEOUT,
 ): Promise<PsResult> {
   return new Promise((resolve, reject) => {
+    const fullCommand = `${DPI_AWARENESS_PREAMBLE}\n${command}`;
     const proc = spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", command],
+      ["-NoProfile", "-NonInteractive", "-Command", fullCommand],
       {
         windowsHide: true,
         env: { ...process.env },
@@ -130,6 +164,272 @@ function mimeTypeFromPath(filePath: string): string {
       );
   }
 }
+
+interface OcrWord {
+  text: string;
+  conf: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  right: number;
+  bottom: number;
+  centerX: number;
+  centerY: number;
+  lineKey: string;
+}
+
+function parseTesseractTsv(tsvText: string): OcrWord[] {
+  const lines = tsvText.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length <= 1) return [];
+
+  const header = lines[0].split("\t");
+  const idx = new Map<string, number>();
+  header.forEach((h, i) => idx.set(h, i));
+
+  const required = [
+    "level",
+    "page_num",
+    "block_num",
+    "par_num",
+    "line_num",
+    "word_num",
+    "left",
+    "top",
+    "width",
+    "height",
+    "conf",
+    "text",
+  ];
+  for (const k of required) {
+    if (!idx.has(k)) return [];
+  }
+
+  const words: OcrWord[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split("\t");
+    if (cols.length < header.length) continue;
+
+    const level = Number(cols[idx.get("level") ?? -1]);
+    if (level !== 5) continue;
+
+    const text = (cols[idx.get("text") ?? -1] ?? "").trim();
+    if (!text) continue;
+
+    const left = Number(cols[idx.get("left") ?? -1]);
+    const top = Number(cols[idx.get("top") ?? -1]);
+    const width = Number(cols[idx.get("width") ?? -1]);
+    const height = Number(cols[idx.get("height") ?? -1]);
+    const conf = Number(cols[idx.get("conf") ?? -1]);
+    if (
+      !Number.isFinite(left) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      continue;
+    }
+
+    const pageNum = cols[idx.get("page_num") ?? -1] ?? "0";
+    const blockNum = cols[idx.get("block_num") ?? -1] ?? "0";
+    const parNum = cols[idx.get("par_num") ?? -1] ?? "0";
+    const lineNum = cols[idx.get("line_num") ?? -1] ?? "0";
+
+    words.push({
+      text,
+      conf: Number.isFinite(conf) ? conf : -1,
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+      centerX: Math.round(left + width / 2),
+      centerY: Math.round(top + height / 2),
+      lineKey: `${pageNum}-${blockNum}-${parNum}-${lineNum}`,
+    });
+  }
+
+  return words;
+}
+
+function normalizeTextForMatch(
+  raw: string,
+  options: { ignoreCase: boolean; stripEmoji: boolean },
+): string {
+  let value = raw;
+  if (options.stripEmoji) {
+    value = value.replace(
+      /\p{Extended_Pictographic}|\p{Emoji_Presentation}|\p{Emoji}\uFE0F?/gu,
+      "",
+    );
+  }
+  if (options.ignoreCase) {
+    value = value.toLowerCase();
+  }
+  return value.replace(/\s+/g, "").trim();
+}
+
+async function runTesseractOcr(
+  imagePath: string,
+  options: { lang: string; psm: number; timeoutMs?: number },
+): Promise<{ resolvedPath: string; words: OcrWord[]; fullText: string }> {
+  const resolvedPath = path.resolve(imagePath);
+  await readFile(resolvedPath);
+
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "aichat-ocr-"));
+  const outputBase = path.join(tempDir, "ocr_result");
+  const escapedImage = psEscape(resolvedPath);
+  const escapedOutput = psEscape(outputBase);
+  const escapedLang = psEscape(options.lang);
+
+  try {
+    const cmd = `
+$tesseractExe = $null
+
+# 1) Explicit environment override
+if (-not $tesseractExe -and $env:OCR_TESSERACT_PATH -and (Test-Path $env:OCR_TESSERACT_PATH)) {
+  $tesseractExe = $env:OCR_TESSERACT_PATH
+}
+if (-not $tesseractExe -and $env:TESSERACT_PATH -and (Test-Path $env:TESSERACT_PATH)) {
+  $tesseractExe = $env:TESSERACT_PATH
+}
+
+# 2) PATH lookup
+if (-not $tesseractExe) {
+  $cmdFound = Get-Command tesseract -ErrorAction SilentlyContinue
+  if ($cmdFound) {
+    $tesseractExe = $cmdFound.Source
+  }
+}
+
+# 3) App Paths registry lookup
+if (-not $tesseractExe) {
+  $appPathKeys = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\tesseract.exe',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\tesseract.exe'
+  )
+  foreach ($k in $appPathKeys) {
+    try {
+      $reg = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
+      $candidate = $reg.'(default)'
+      if ($candidate -and (Test-Path $candidate)) {
+        $tesseractExe = $candidate
+        break
+      }
+    } catch {}
+  }
+}
+
+# 4) Common install paths across all filesystem drives
+if (-not $tesseractExe) {
+  $drives = Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue
+  foreach ($d in $drives) {
+    $root = $d.Root
+    $candidates = @(
+      (Join-Path $root 'Program Files\Tesseract-OCR\tesseract.exe'),
+      (Join-Path $root 'Program Files (x86)\Tesseract-OCR\tesseract.exe')
+    )
+    foreach ($c in $candidates) {
+      if (Test-Path $c) {
+        $tesseractExe = $c
+        break
+      }
+    }
+    if ($tesseractExe) { break }
+  }
+}
+
+if (-not $tesseractExe) {
+  Write-Output "OCR_ERROR:TESSERACT_NOT_FOUND"
+  exit 127
+}
+
+& $tesseractExe '${escapedImage}' '${escapedOutput}' -l '${escapedLang}' --oem 1 --psm ${options.psm} tsv
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Output "OCR_OK"
+`;
+
+    const result = await executePowerShell(cmd, options.timeoutMs ?? 120_000);
+    if (result.exitCode !== 0) {
+      if ((result.stdout || "").includes("OCR_ERROR:TESSERACT_NOT_FOUND")) {
+        throw new Error(
+          "OCR_UNAVAILABLE_TESSERACT_NOT_INSTALLED: tesseract not found in PATH. 请安装 Tesseract OCR，或改用 vision_analyze（AI兜底）。",
+        );
+      }
+      throw new Error(result.stderr || result.stdout || "Tesseract OCR failed");
+    }
+
+    const tsvPath = `${outputBase}.tsv`;
+    const tsvText = await readFile(tsvPath, "utf-8");
+    const words = parseTesseractTsv(tsvText);
+    const fullText = words.map((w) => w.text).join(" ");
+    return { resolvedPath, words, fullText };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+// ─── 0. screen_info ────────────────────────────────────────────
+
+server.tool(
+  "screen_info",
+  "List all connected monitors/displays with their index, name, resolution, working area, DPI scale, and primary status.",
+  {},
+  async () => {
+    log("INFO", "screen_info");
+    try {
+      const cmd = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$screens = [System.Windows.Forms.Screen]::AllScreens
+$results = @()
+$index = 0
+foreach ($s in $screens) {
+  $results += [PSCustomObject]@{
+    Index = $index
+    DeviceName = $s.DeviceName
+    Primary = $s.Primary
+    BoundsX = $s.Bounds.X
+    BoundsY = $s.Bounds.Y
+    BoundsWidth = $s.Bounds.Width
+    BoundsHeight = $s.Bounds.Height
+    WorkAreaX = $s.WorkingArea.X
+    WorkAreaY = $s.WorkingArea.Y
+    WorkAreaWidth = $s.WorkingArea.Width
+    WorkAreaHeight = $s.WorkingArea.Height
+    BitsPerPixel = $s.BitsPerPixel
+  }
+  $index++
+}
+$results | ConvertTo-Json -Compress
+`;
+      const result = await executePowerShell(cmd);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to get screen info"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `screen_info failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
 
 // ─── 1. window_list ────────────────────────────────────────────
 
@@ -297,7 +597,7 @@ Write-Output "Set window '$($proc.ProcessName) - $($proc.MainWindowTitle)' (PID:
 
 server.tool(
   "window_layout",
-  "Move/resize a window to a predefined screen layout position (split-screen, maximize, minimize, center, etc.).",
+  "Move/resize a window to a predefined screen layout position (split-screen, maximize, minimize, center, etc.). Supports multi-monitor via optional monitor index.",
   {
     pid: z.number().describe("Process ID of the target window"),
     layout: z
@@ -315,10 +615,25 @@ server.tool(
         "minimize",
       ])
       .describe("Target layout position for the window"),
+    monitor: z
+      .number()
+      .optional()
+      .describe(
+        "Monitor index (0-based) to place the window on. Use screen_info to list monitors. Omit for primary screen.",
+      ),
   },
-  async ({ pid, layout }) => {
-    log("INFO", `window_layout pid=${pid} layout=${layout}`);
+  async ({ pid, layout, monitor }) => {
+    log(
+      "INFO",
+      `window_layout pid=${pid} layout=${layout} monitor=${monitor ?? "primary"}`,
+    );
     try {
+      // Build screen selection: use specified monitor or primary
+      const screenSelection =
+        monitor !== undefined
+          ? `$screen = [System.Windows.Forms.Screen]::AllScreens[${monitor}].WorkingArea`
+          : `$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea`;
+
       // Build layout-specific logic
       let layoutLogic: string;
       if (layout === "maximize") {
@@ -363,7 +678,7 @@ server.tool(
 # Restore window first if maximized
 [WinLayout]::ShowWindow($hwnd, 9) | Out-Null  # SW_RESTORE
 Add-Type -AssemblyName System.Windows.Forms
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+${screenSelection}
 ${calcCode}
 $xFinal = $x + $screen.X
 $yFinal = $y + $screen.Y
@@ -487,32 +802,119 @@ Write-Output "Set opacity of '$($proc.ProcessName) - $($proc.MainWindowTitle)' (
   },
 );
 
-// ─── 6. screenshot ─────────────────────────────────────────────
+// ─── 6. screenshot (enhanced: region mode + base64 return) ─────
 
 server.tool(
   "screenshot",
-  "Take a screenshot and save it to a file. mode='full' captures the primary screen in screen coordinates; mode='active' captures only the active window area (window-local visual region).",
+  "Take a screenshot. Supports full screen, active window, or custom region. Can optionally return base64 image data directly for AI analysis without needing a separate file read step.",
   {
     savePath: z
       .string()
+      .optional()
       .describe(
-        "File path to save the screenshot (e.g. C:/screenshots/capture.png)",
+        "File path to save the screenshot. If omitted, a temp file is used (auto-cleaned when returnBase64=true).",
       ),
     mode: z
-      .enum(["full", "active"])
+      .enum(["full", "active", "region"])
       .optional()
-      .default("full")
+      .default("active")
       .describe(
-        "Screenshot mode: 'full' for primary screen, 'active' for active-window crop. Coordinates inferred from 'active' image are relative to that window and must be converted before ui_click.",
+        "Screenshot mode: 'full' for entire screen, 'active' for active-window crop, 'region' for custom rectangle. Coordinates inferred from 'active' image are relative to that window.",
+      ),
+    monitor: z
+      .number()
+      .optional()
+      .describe(
+        "Monitor index (0-based) for 'full' mode. Use screen_info to list monitors. Omit for primary screen.",
+      ),
+    regionX: z
+      .number()
+      .optional()
+      .describe(
+        "Region X coordinate in screen pixels (only for mode='region')",
+      ),
+    regionY: z
+      .number()
+      .optional()
+      .describe(
+        "Region Y coordinate in screen pixels (only for mode='region')",
+      ),
+    regionWidth: z
+      .number()
+      .optional()
+      .describe("Region width in pixels (only for mode='region')"),
+    regionHeight: z
+      .number()
+      .optional()
+      .describe("Region height in pixels (only for mode='region')"),
+    returnBase64: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe(
+        "If true, return image as base64 data in the MCP response (useful for direct AI vision analysis)",
       ),
   },
-  async ({ savePath, mode }) => {
-    log("INFO", `screenshot savePath=${savePath} mode=${mode}`);
+  async ({
+    savePath,
+    mode,
+    monitor,
+    regionX,
+    regionY,
+    regionWidth,
+    regionHeight,
+    returnBase64,
+  }) => {
+    log(
+      "INFO",
+      `screenshot savePath=${savePath} mode=${mode} monitor=${monitor ?? "primary"} returnBase64=${returnBase64}`,
+    );
+
+    // Determine actual save path
+    let actualPath = savePath;
+    let tempDir: string | null = null;
+    if (!actualPath) {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "aichat-ss-"));
+      actualPath = path.join(tempDir, "screenshot.png");
+    }
+
     try {
-      const escapedPath = psEscape(savePath);
+      const escapedPath = psEscape(actualPath);
 
       let cmd: string;
-      if (mode === "active") {
+      if (mode === "region") {
+        if (
+          regionX == null ||
+          regionY == null ||
+          regionWidth == null ||
+          regionHeight == null
+        ) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "Error: mode='region' requires regionX, regionY, regionWidth, regionHeight parameters",
+              },
+            ],
+            isError: true,
+          };
+        }
+        cmd = `
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+$bmp = New-Object System.Drawing.Bitmap(${regionWidth}, ${regionHeight})
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen(${regionX}, ${regionY}, 0, 0, (New-Object System.Drawing.Size(${regionWidth}, ${regionHeight})))
+$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$dpiX = [math]::Round($g.DpiX, 2)
+$dpiY = [math]::Round($g.DpiY, 2)
+$scaleX = [math]::Round($g.DpiX / 96.0, 4)
+$scaleY = [math]::Round($g.DpiY / 96.0, 4)
+$g.Dispose(); $bmp.Dispose()
+$fi = Get-Item '${escapedPath}'
+Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length/1KB, 1)) KB, dimensions: ${regionWidth}x${regionHeight}, region: ${regionX},${regionY}-$([int]${regionX}+[int]${regionWidth}),$([int]${regionY}+[int]${regionHeight}), dpi: $dpiX/$dpiY, scale: $scaleX/$scaleY)"
+`;
+      } else if (mode === "active") {
         cmd = `
 Add-Type @"
 using System;
@@ -528,6 +930,7 @@ public class WinCapture {
 }
 "@
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
 $hwnd = [WinCapture]::GetForegroundWindow()
 $rect = New-Object WinCapture+RECT
 [WinCapture]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
@@ -541,22 +944,40 @@ $bmp = New-Object System.Drawing.Bitmap($width, $height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($width, $height)))
 $bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$dpiX = [math]::Round($g.DpiX, 2)
+$dpiY = [math]::Round($g.DpiY, 2)
+$scaleX = [math]::Round($g.DpiX / 96.0, 4)
+$scaleY = [math]::Round($g.DpiY / 96.0, 4)
+$primary = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $g.Dispose(); $bmp.Dispose()
 $fi = Get-Item '${escapedPath}'
-Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length/1KB, 1)) KB, dimensions: $($width)x$($height))"
+Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length/1KB, 1)) KB, dimensions: $($width)x$($height), dpi: $dpiX/$dpiY, scale: $scaleX/$scaleY, windowRect: $($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom), primaryBounds: $($primary.Width)x$($primary.Height))"
 `;
       } else {
+        const screenSelector =
+          monitor !== undefined
+            ? `$screen = [System.Windows.Forms.Screen]::AllScreens[${monitor}].Bounds`
+            : `$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds`;
+        const workAreaSelector =
+          monitor !== undefined
+            ? `$working = [System.Windows.Forms.Screen]::AllScreens[${monitor}].WorkingArea`
+            : `$working = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea`;
         cmd = `
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+${screenSelector}
 $bmp = New-Object System.Drawing.Bitmap($screen.Width, $screen.Height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
 $bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$dpiX = [math]::Round($g.DpiX, 2)
+$dpiY = [math]::Round($g.DpiY, 2)
+$scaleX = [math]::Round($g.DpiX / 96.0, 4)
+$scaleY = [math]::Round($g.DpiY / 96.0, 4)
+${workAreaSelector}
 $g.Dispose(); $bmp.Dispose()
 $fi = Get-Item '${escapedPath}'
-Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length/1KB, 1)) KB, dimensions: $($screen.Width)x$($screen.Height))"
+Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length/1KB, 1)) KB, dimensions: $($screen.Width)x$($screen.Height), dpi: $dpiX/$dpiY, scale: $scaleX/$scaleY, screenBounds: $($screen.X),$($screen.Y)-$($screen.Width)x$($screen.Height), workingArea: $($working.Width)x$($working.Height))"
 `;
       }
 
@@ -572,6 +993,26 @@ Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length
           isError: true,
         };
       }
+
+      // Return base64 image data if requested
+      if (returnBase64) {
+        const imageBuffer = await readFile(actualPath);
+        const base64 = imageBuffer.toString("base64");
+        const contentParts: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        > = [
+          { type: "image" as const, data: base64, mimeType: "image/png" },
+          { type: "text" as const, text: result.stdout },
+        ];
+        // Clean up temp file if no explicit savePath
+        if (!savePath && tempDir) {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+          tempDir = null;
+        }
+        return { content: contentParts };
+      }
+
       return {
         content: [{ type: "text" as const, text: result.stdout }],
       };
@@ -581,6 +1022,11 @@ Write-Output "Screenshot saved: ${escapedPath} (size: $([math]::Round($fi.Length
         content: [{ type: "text" as const, text: `Error: ${err.message}` }],
         isError: true,
       };
+    } finally {
+      // Clean up temp dir if base64 was not requested but we used a temp
+      if (tempDir && !savePath) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   },
 );
@@ -1011,8 +1457,234 @@ Write-Output "⚠ UI自动化操作已执行: Hotkey ${normalized.join("+")} sen
 // ─── 12. vision_analyze ───────────────────────────────────────
 
 server.tool(
+  "ocr_extract",
+  "[非AI工具] 使用本地 Tesseract OCR 提取图片文字与坐标框（不调用大模型）。",
+  {
+    imagePath: z
+      .string()
+      .describe("Absolute or relative path to a local image file"),
+    lang: z
+      .string()
+      .optional()
+      .default("chi_sim+eng")
+      .describe("Tesseract language(s), e.g. chi_sim+eng"),
+    psm: z
+      .number()
+      .int()
+      .min(3)
+      .max(13)
+      .optional()
+      .default(6)
+      .describe("Tesseract page segmentation mode, default 6"),
+    minConfidence: z
+      .number()
+      .min(-1)
+      .max(100)
+      .optional()
+      .default(40)
+      .describe("Minimum word confidence to keep, default 40"),
+  },
+  async ({ imagePath, lang, psm, minConfidence }) => {
+    log(
+      "INFO",
+      `[NON-AI] ocr_extract imagePath=${imagePath} lang=${lang} psm=${psm}`,
+    );
+    try {
+      const { resolvedPath, words, fullText } = await runTesseractOcr(
+        imagePath,
+        {
+          lang,
+          psm,
+        },
+      );
+
+      const filtered = words.filter((w) => w.conf >= minConfidence);
+      const limited = filtered.slice(0, 500);
+      const payload = {
+        engine: "tesseract",
+        mode: "non-ai",
+        imagePath: resolvedPath,
+        lang,
+        psm,
+        minConfidence,
+        totalWords: words.length,
+        returnedWords: limited.length,
+        truncated: filtered.length > limited.length,
+        fullTextPreview: fullText.slice(0, 800),
+        words: limited,
+      };
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: truncate(JSON.stringify(payload, null, 2)),
+          },
+        ],
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log("ERROR", `ocr_extract failed: ${msg}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${msg}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+server.tool(
+  "ocr_find_text",
+  "[非AI工具] 使用本地 OCR 在图片中定位目标文本，返回文本框与中心点坐标（不调用大模型）。",
+  {
+    imagePath: z
+      .string()
+      .describe("Absolute or relative path to a local image file"),
+    targetText: z.string().describe("Text to find in image"),
+    lang: z
+      .string()
+      .optional()
+      .default("chi_sim+eng")
+      .describe("Tesseract language(s), e.g. chi_sim+eng"),
+    psm: z
+      .number()
+      .int()
+      .min(3)
+      .max(13)
+      .optional()
+      .default(6)
+      .describe("Tesseract page segmentation mode, default 6"),
+    ignoreCase: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("Whether to ignore case when matching"),
+    stripEmoji: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("Whether to strip emoji for fuzzy matching"),
+    minConfidence: z
+      .number()
+      .min(-1)
+      .max(100)
+      .optional()
+      .default(30)
+      .describe("Minimum OCR confidence to consider, default 30"),
+  },
+  async ({
+    imagePath,
+    targetText,
+    lang,
+    psm,
+    ignoreCase,
+    stripEmoji,
+    minConfidence,
+  }) => {
+    log(
+      "INFO",
+      `[NON-AI] ocr_find_text imagePath=${imagePath} target=${targetText}`,
+    );
+    try {
+      const { resolvedPath, words } = await runTesseractOcr(imagePath, {
+        lang,
+        psm,
+      });
+
+      const normalizedTarget = normalizeTextForMatch(targetText, {
+        ignoreCase,
+        stripEmoji,
+      });
+
+      if (!normalizedTarget) {
+        throw new Error(
+          "targetText is empty after normalization; please provide a valid targetText.",
+        );
+      }
+
+      const candidates = words
+        .filter((w) => w.conf >= minConfidence)
+        .map((w) => {
+          const normalized = normalizeTextForMatch(w.text, {
+            ignoreCase,
+            stripEmoji,
+          });
+          let score = 0;
+          if (!normalized) {
+            return { word: w, normalized, score };
+          }
+          if (normalized === normalizedTarget) score = 100;
+          else if (normalized.includes(normalizedTarget)) score = 80;
+          else if (normalizedTarget.includes(normalized)) score = 60;
+          score += Math.max(0, Math.min(20, Math.round(w.conf / 5)));
+          return { word: w, normalized, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score || b.word.conf - a.word.conf);
+
+      if (candidates.length === 0) {
+        const sample = words
+          .filter((w) => w.conf >= minConfidence)
+          .slice(0, 20)
+          .map((w) => w.text);
+        const payload = {
+          engine: "tesseract",
+          mode: "non-ai",
+          found: false,
+          imagePath: resolvedPath,
+          targetText,
+          normalizedTarget,
+          message: "No matching text found by OCR.",
+          sampleTexts: sample,
+        };
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify(payload, null, 2) },
+          ],
+        };
+      }
+
+      const best = candidates[0];
+      const payload = {
+        engine: "tesseract",
+        mode: "non-ai",
+        found: true,
+        imagePath: resolvedPath,
+        targetText,
+        normalizedTarget,
+        matchedText: best.word.text,
+        confidence: best.word.conf,
+        matchScore: best.score,
+        coordinates: {
+          left: best.word.left,
+          top: best.word.top,
+          right: best.word.right,
+          bottom: best.word.bottom,
+          centerX: best.word.centerX,
+          centerY: best.word.centerY,
+        },
+        note: "Coordinates are relative to the provided image. For full-screen image they are absolute screen coordinates.",
+      };
+
+      return {
+        content: [
+          { type: "text" as const, text: JSON.stringify(payload, null, 2) },
+        ],
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log("ERROR", `ocr_find_text failed: ${msg}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${msg}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+server.tool(
   "vision_analyze",
-  "Analyze a local image using an OpenAI-compatible vision model. API settings are usually preconfigured via VISION_* env vars; call this tool directly without asking user for apiBase/apiKey unless the call fails with missing config. If multiple analysis dimensions are needed for the same image, combine them into one comprehensive call and return all results together.",
+  "[AI工具-兜底] 使用 OpenAI-compatible 视觉模型分析图片。当非AI工具（如 OCR）无法满足需求时再调用。API settings are usually preconfigured via VISION_* env vars; call this tool directly without asking user for apiBase/apiKey unless the call fails with missing config. If multiple analysis dimensions are needed for the same image, combine them into one comprehensive call and return all results together.",
   {
     imagePath: z
       .string()
@@ -1194,6 +1866,1276 @@ server.tool(
       };
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  },
+);
+
+// ─── 16. clipboard_read ────────────────────────────────────────
+
+server.tool(
+  "clipboard_read",
+  "Read the current content from the Windows clipboard. Returns text content, or indicates if the clipboard contains an image or other format.",
+  {
+    format: z
+      .enum(["text", "image", "auto"])
+      .optional()
+      .default("auto")
+      .describe(
+        "Format to read: 'text' for text only, 'image' to save clipboard image, 'auto' to detect",
+      ),
+    imageSavePath: z
+      .string()
+      .optional()
+      .describe(
+        "When format='image' or auto-detected as image, save the clipboard image to this path",
+      ),
+  },
+  async ({ format, imageSavePath }) => {
+    log("INFO", `clipboard_read format=${format}`);
+    try {
+      let cmd: string;
+      if (format === "image" || (format === "auto" && imageSavePath)) {
+        const saveTo = imageSavePath ? psEscape(imageSavePath) : "";
+        cmd = `
+Add-Type -AssemblyName System.Windows.Forms
+$cb = [System.Windows.Forms.Clipboard]::GetDataObject()
+if ($cb.GetDataPresent([System.Windows.Forms.DataFormats]::Bitmap)) {
+  $img = $cb.GetData([System.Windows.Forms.DataFormats]::Bitmap)
+  ${saveTo ? `$img.Save('${saveTo}', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output "CLIPBOARD_IMAGE_SAVED:${saveTo}"` : `Write-Output "CLIPBOARD_CONTAINS_IMAGE:$($img.Width)x$($img.Height)"`}
+} elseif ($cb.GetDataPresent([System.Windows.Forms.DataFormats]::UnicodeText)) {
+  $text = $cb.GetData([System.Windows.Forms.DataFormats]::UnicodeText)
+  Write-Output "CLIPBOARD_TEXT:$text"
+} else {
+  $formats = $cb.GetFormats() -join ', '
+  Write-Output "CLIPBOARD_OTHER_FORMATS:$formats"
+}
+`;
+      } else {
+        cmd = `Get-Clipboard -ErrorAction Stop`;
+      }
+
+      const result = await executePowerShell(cmd, 10_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to read clipboard"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // If image was saved, also return it as base64
+      if (imageSavePath && result.stdout.includes("CLIPBOARD_IMAGE_SAVED")) {
+        try {
+          const imageBuffer = await readFile(imageSavePath);
+          const base64 = imageBuffer.toString("base64");
+          return {
+            content: [
+              { type: "image" as const, data: base64, mimeType: "image/png" },
+              { type: "text" as const, text: result.stdout },
+            ],
+          };
+        } catch {
+          // Fall through to text result
+        }
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.stdout || "(clipboard is empty)",
+          },
+        ],
+      };
+    } catch (err: any) {
+      log("ERROR", `clipboard_read failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 17. clipboard_write ───────────────────────────────────────
+
+server.tool(
+  "clipboard_write",
+  "Write content to the Windows clipboard. Supports text and image file paths.",
+  {
+    text: z.string().optional().describe("Text content to write to clipboard"),
+    imagePath: z
+      .string()
+      .optional()
+      .describe(
+        "Path to an image file to copy to clipboard (overrides text if both provided)",
+      ),
+  },
+  async ({ text, imagePath }) => {
+    log(
+      "INFO",
+      `clipboard_write text=${text?.length ?? 0}chars imagePath=${imagePath}`,
+    );
+    try {
+      if (!text && !imagePath) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Error: Provide either 'text' or 'imagePath'",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      let cmd: string;
+      if (imagePath) {
+        const escapedImgPath = psEscape(path.resolve(imagePath));
+        cmd = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$img = [System.Drawing.Image]::FromFile('${escapedImgPath}')
+[System.Windows.Forms.Clipboard]::SetImage($img)
+$img.Dispose()
+Write-Output "Copied image to clipboard: ${escapedImgPath}"
+`;
+      } else {
+        const escapedText = psEscape(text!);
+        cmd = `Set-Clipboard -Value '${escapedText}'; Write-Output "Copied ${text!.length} characters to clipboard"`;
+      }
+
+      const result = await executePowerShell(cmd, 10_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to write clipboard"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `clipboard_write failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 18. ui_scroll ─────────────────────────────────────────────
+
+server.tool(
+  "ui_scroll",
+  "Simulate mouse wheel scrolling at the current cursor position or specified coordinates. Positive delta scrolls up, negative scrolls down. ⚠ UI automation operation.",
+  {
+    delta: z
+      .number()
+      .describe(
+        "Scroll amount: positive = scroll up, negative = scroll down. Typical values: 3 (one page up), -3 (one page down), 1/-1 for single line",
+      ),
+    x: z
+      .number()
+      .optional()
+      .describe("Optional: move cursor to this X coordinate before scrolling"),
+    y: z
+      .number()
+      .optional()
+      .describe("Optional: move cursor to this Y coordinate before scrolling"),
+  },
+  async ({ delta, x, y }) => {
+    log("INFO", `ui_scroll delta=${delta} x=${x} y=${y}`);
+    try {
+      // Each 'click' of the wheel is 120 units in Windows
+      const wheelDelta = delta * 120;
+      const moveCmd =
+        x != null && y != null
+          ? `[WinScroll]::SetCursorPos(${x}, ${y}) | Out-Null`
+          : "";
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinScroll {
+  [DllImport("user32.dll")]
+  public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")]
+  public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, int dwExtraInfo);
+  public const uint MOUSEEVENTF_WHEEL = 0x0800;
+}
+"@
+${moveCmd}
+[WinScroll]::mouse_event([WinScroll]::MOUSEEVENTF_WHEEL, 0, 0, ${wheelDelta}, 0)
+Write-Output "⚠ UI自动化操作已执行: Scrolled delta=${delta} (wheelDelta=${wheelDelta})${x != null ? ` at (${x}, ${y})` : " at current cursor position"}"
+`;
+      const result = await executePowerShell(cmd);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to scroll"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_scroll failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 19. ui_drag ───────────────────────────────────────────────
+
+server.tool(
+  "ui_drag",
+  "Simulate a mouse drag operation from one point to another (press-move-release). Useful for dragging files, resizing windows, or moving elements. ⚠ UI automation operation.",
+  {
+    fromX: z.number().describe("Starting X coordinate (absolute screen)"),
+    fromY: z.number().describe("Starting Y coordinate (absolute screen)"),
+    toX: z.number().describe("Ending X coordinate (absolute screen)"),
+    toY: z.number().describe("Ending Y coordinate (absolute screen)"),
+    button: z
+      .enum(["left", "right"])
+      .optional()
+      .default("left")
+      .describe("Mouse button to use for dragging"),
+    steps: z
+      .number()
+      .int()
+      .min(2)
+      .max(100)
+      .optional()
+      .default(20)
+      .describe(
+        "Number of intermediate steps for smooth drag movement, default 20",
+      ),
+    durationMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(5000)
+      .optional()
+      .default(500)
+      .describe("Total drag duration in milliseconds, default 500"),
+  },
+  async ({ fromX, fromY, toX, toY, button, steps, durationMs }) => {
+    log(
+      "INFO",
+      `ui_drag from=(${fromX},${fromY}) to=(${toX},${toY}) button=${button} steps=${steps}`,
+    );
+    try {
+      const isRight = button === "right";
+      const downFlag = isRight ? "0x0008" : "0x0002";
+      const upFlag = isRight ? "0x0010" : "0x0004";
+      const stepDelay = Math.round(durationMs / steps);
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinDrag {
+  [DllImport("user32.dll")]
+  public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")]
+  public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, int dwExtraInfo);
+}
+"@
+# Move to start position
+[WinDrag]::SetCursorPos(${fromX}, ${fromY}) | Out-Null
+Start-Sleep -Milliseconds 50
+
+# Press mouse button
+[WinDrag]::mouse_event(${downFlag}, 0, 0, 0, 0)
+Start-Sleep -Milliseconds 50
+
+# Smooth drag movement
+for ($i = 1; $i -le ${steps}; $i++) {
+  $progress = $i / ${steps}
+  $cx = [int](${fromX} + (${toX} - ${fromX}) * $progress)
+  $cy = [int](${fromY} + (${toY} - ${fromY}) * $progress)
+  [WinDrag]::SetCursorPos($cx, $cy) | Out-Null
+  Start-Sleep -Milliseconds ${stepDelay}
+}
+
+# Release mouse button
+[WinDrag]::mouse_event(${upFlag}, 0, 0, 0, 0)
+Write-Output "⚠ UI自动化操作已执行: ${button} drag from (${fromX}, ${fromY}) to (${toX}, ${toY}) in ${steps} steps over ${durationMs}ms"
+`;
+      const timeout = Math.max(DEFAULT_TIMEOUT, durationMs + 10000);
+      const result = await executePowerShell(cmd, timeout);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to drag"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_drag failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 20. ui_mouse_move ─────────────────────────────────────────
+
+server.tool(
+  "ui_mouse_move",
+  "Move the mouse cursor to specified coordinates without clicking. Useful for triggering hover menus, tooltips, or highlighting. ⚠ UI automation operation.",
+  {
+    x: z.number().describe("Target X coordinate (absolute screen)"),
+    y: z.number().describe("Target Y coordinate (absolute screen)"),
+    smooth: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe(
+        "If true, animate the cursor movement smoothly instead of jumping",
+      ),
+  },
+  async ({ x, y, smooth }) => {
+    log("INFO", `ui_mouse_move x=${x} y=${y} smooth=${smooth}`);
+    try {
+      let moveLogic: string;
+      if (smooth) {
+        moveLogic = `
+$cursorInfo = New-Object WinMove+POINT
+[WinMove]::GetCursorPos([ref]$cursorInfo) | Out-Null
+$startX = $cursorInfo.X
+$startY = $cursorInfo.Y
+$steps = 15
+for ($i = 1; $i -le $steps; $i++) {
+  $progress = $i / $steps
+  $cx = [int]($startX + (${x} - $startX) * $progress)
+  $cy = [int]($startY + (${y} - $startY) * $progress)
+  [WinMove]::SetCursorPos($cx, $cy) | Out-Null
+  Start-Sleep -Milliseconds 15
+}`;
+      } else {
+        moveLogic = `[WinMove]::SetCursorPos(${x}, ${y}) | Out-Null`;
+      }
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinMove {
+  [DllImport("user32.dll")]
+  public static extern bool SetCursorPos(int X, int Y);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")]
+  public static extern bool GetCursorPos(ref POINT lpPoint);
+}
+"@
+${moveLogic}
+Write-Output "⚠ UI自动化操作已执行: Mouse moved to (${x}, ${y})${smooth ? " (smooth animation)" : ""}"
+`;
+      const result = await executePowerShell(cmd);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to move mouse"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_mouse_move failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 21. ui_inspect ────────────────────────────────────────────
+
+server.tool(
+  "ui_inspect",
+  "Inspect the UI Automation element tree of a window. Returns a structured tree of all interactive elements (buttons, text fields, menus, etc.) with their names, types, and bounding rectangles. This enables precise element-based interaction instead of coordinate guessing.",
+  {
+    pid: z
+      .number()
+      .optional()
+      .describe(
+        "Process ID of the target window. If omitted, inspects the active foreground window.",
+      ),
+    maxDepth: z
+      .number()
+      .int()
+      .min(1)
+      .max(10)
+      .optional()
+      .default(4)
+      .describe("Maximum depth of the UI tree to traverse, default 4"),
+    maxElements: z
+      .number()
+      .int()
+      .min(10)
+      .max(500)
+      .optional()
+      .default(150)
+      .describe("Maximum number of elements to return, default 150"),
+  },
+  async ({ pid, maxDepth, maxElements }) => {
+    log(
+      "INFO",
+      `ui_inspect pid=${pid ?? "active"} maxDepth=${maxDepth} maxElements=${maxElements}`,
+    );
+    try {
+      const pidClause = pid
+        ? `$proc = Get-Process -Id ${pid} -ErrorAction Stop; $hwnd = $proc.MainWindowHandle`
+        : `$hwnd = [UiaHelper]::GetForegroundWindow()`;
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaHelper {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+}
+"@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+${pidClause}
+if ($hwnd -eq [IntPtr]::Zero) {
+  Write-Error "No valid window handle found"
+  exit 1
+}
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$count = 0
+$maxCount = ${maxElements}
+$maxD = ${maxDepth}
+
+function Get-UiaTree {
+  param($element, $depth)
+  if ($depth -gt $maxD -or $script:count -ge $maxCount) { return $null }
+  $script:count++
+
+  $current = $element.Current
+  $rect = $current.BoundingRectangle
+  $node = [ordered]@{
+    name = $current.Name
+    type = $current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+    automationId = $current.AutomationId
+    className = $current.ClassName
+    isEnabled = $current.IsEnabled
+    bounds = @{
+      x = [int]$rect.X
+      y = [int]$rect.Y
+      width = [int]$rect.Width
+      height = [int]$rect.Height
+      centerX = [int]($rect.X + $rect.Width / 2)
+      centerY = [int]($rect.Y + $rect.Height / 2)
+    }
+  }
+
+  # Get supported patterns
+  $patterns = @()
+  try {
+    $supported = $element.GetSupportedPatterns()
+    foreach ($p in $supported) {
+      $patterns += $p.ProgrammaticName -replace 'Pattern$', ''
+    }
+  } catch {}
+  if ($patterns.Count -gt 0) { $node.patterns = $patterns }
+
+  # Recurse children
+  $children = @()
+  $child = $walker.GetFirstChild($element)
+  while ($child -ne $null -and $script:count -lt $maxCount) {
+    $childNode = Get-UiaTree -element $child -depth ($depth + 1)
+    if ($childNode) { $children += $childNode }
+    $child = $walker.GetNextSibling($child)
+  }
+  if ($children.Count -gt 0) { $node.children = $children }
+
+  return $node
+}
+
+$tree = Get-UiaTree -element $root -depth 0
+$result = @{
+  windowTitle = $root.Current.Name
+  processId = $root.Current.ProcessId
+  totalElements = $script:count
+  maxDepth = $maxD
+  truncated = $script:count -ge $maxCount
+  tree = $tree
+}
+$result | ConvertTo-Json -Depth 20 -Compress
+`;
+
+      const result = await executePowerShell(cmd, 30_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to inspect UI"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: truncate(result.stdout) }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_inspect failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 22. ui_find_element ───────────────────────────────────────
+
+server.tool(
+  "ui_find_element",
+  "Find a specific UI element in a window by name, automationId, or control type using Windows UI Automation. Returns the element's properties and coordinates for precise interaction.",
+  {
+    pid: z
+      .number()
+      .optional()
+      .describe(
+        "Process ID of target window. If omitted, uses the active foreground window.",
+      ),
+    name: z
+      .string()
+      .optional()
+      .describe("Element name to search for (partial match supported)"),
+    automationId: z
+      .string()
+      .optional()
+      .describe("Exact AutomationId to search for"),
+    controlType: z
+      .string()
+      .optional()
+      .describe(
+        "Control type to filter by: Button, Edit, Text, CheckBox, ComboBox, ListItem, MenuItem, TabItem, TreeItem, Hyperlink, etc.",
+      ),
+    maxResults: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .optional()
+      .default(10)
+      .describe("Maximum number of matching elements to return, default 10"),
+  },
+  async ({ pid, name, automationId, controlType, maxResults }) => {
+    log(
+      "INFO",
+      `ui_find_element pid=${pid ?? "active"} name=${name} automationId=${automationId} controlType=${controlType}`,
+    );
+    try {
+      if (!name && !automationId && !controlType) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Error: Provide at least one search criterion: name, automationId, or controlType",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const pidClause = pid
+        ? `$proc = Get-Process -Id ${pid} -ErrorAction Stop; $hwnd = $proc.MainWindowHandle`
+        : `$hwnd = [UiaHelper]::GetForegroundWindow()`;
+
+      // Build conditions
+      const conditions: string[] = [];
+      if (automationId) {
+        conditions.push(
+          `New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '${psEscape(automationId)}')`,
+        );
+      }
+      if (controlType) {
+        conditions.push(
+          `New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::${controlType})`,
+        );
+      }
+
+      let conditionCode: string;
+      if (conditions.length === 0) {
+        // Name-only search: use TrueCondition and filter manually
+        conditionCode = `$condition = [System.Windows.Automation.Condition]::TrueCondition`;
+      } else if (conditions.length === 1) {
+        conditionCode = `$condition = ${conditions[0]}`;
+      } else {
+        conditionCode = `$condition = New-Object System.Windows.Automation.AndCondition(${conditions.join(", ")})`;
+      }
+
+      const nameFilter = name
+        ? `$elements = $elements | Where-Object { $_.Current.Name -like '*${psEscape(name)}*' }`
+        : "";
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaHelper {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+}
+"@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+${pidClause}
+if ($hwnd -eq [IntPtr]::Zero) {
+  Write-Error "No valid window handle found"
+  exit 1
+}
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+${conditionCode}
+$elements = @($root.FindAll([System.Windows.Automation.TreeScope]::Subtree, $condition))
+${nameFilter}
+
+$results = @()
+$count = 0
+foreach ($el in $elements) {
+  if ($count -ge ${maxResults}) { break }
+  $c = $el.Current
+  $rect = $c.BoundingRectangle
+  if ($rect.Width -le 0 -or $rect.Height -le 0) { continue }
+
+  $patterns = @()
+  try {
+    $supported = $el.GetSupportedPatterns()
+    foreach ($p in $supported) {
+      $patterns += $p.ProgrammaticName -replace 'Pattern$', ''
+    }
+  } catch {}
+
+  $results += [ordered]@{
+    name = $c.Name
+    type = $c.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+    automationId = $c.AutomationId
+    className = $c.ClassName
+    isEnabled = $c.IsEnabled
+    bounds = @{
+      x = [int]$rect.X
+      y = [int]$rect.Y
+      width = [int]$rect.Width
+      height = [int]$rect.Height
+      centerX = [int]($rect.X + $rect.Width / 2)
+      centerY = [int]($rect.Y + $rect.Height / 2)
+    }
+    patterns = $patterns
+  }
+  $count++
+}
+
+$output = @{
+  windowTitle = $root.Current.Name
+  processId = $root.Current.ProcessId
+  searchCriteria = @{ name = '${psEscape(name ?? "")}'; automationId = '${psEscape(automationId ?? "")}'; controlType = '${psEscape(controlType ?? "")}' }
+  totalFound = $elements.Count
+  returned = $results.Count
+  elements = $results
+}
+$output | ConvertTo-Json -Depth 10 -Compress
+`;
+
+      const result = await executePowerShell(cmd, 30_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to find elements"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: truncate(result.stdout) }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_find_element failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 23. ui_element_action ─────────────────────────────────────
+
+server.tool(
+  "ui_element_action",
+  "Perform an action on a UI element found by name or automationId. Supports clicking buttons, typing in text fields, toggling checkboxes, selecting items, etc. Uses Windows UI Automation patterns for reliable interaction. ⚠ UI automation operation.",
+  {
+    pid: z
+      .number()
+      .optional()
+      .describe(
+        "Process ID of target window. If omitted, uses the active foreground window.",
+      ),
+    name: z.string().optional().describe("Element name to find and act on"),
+    automationId: z
+      .string()
+      .optional()
+      .describe("Element AutomationId to find and act on"),
+    controlType: z
+      .string()
+      .optional()
+      .describe(
+        "Control type filter: Button, Edit, CheckBox, ComboBox, MenuItem, etc.",
+      ),
+    action: z
+      .enum([
+        "click",
+        "invoke",
+        "setValue",
+        "toggle",
+        "select",
+        "expand",
+        "collapse",
+        "scrollIntoView",
+      ])
+      .describe("Action to perform on the element"),
+    value: z
+      .string()
+      .optional()
+      .describe(
+        "Value to set (required for 'setValue' action, e.g. text to type into an Edit control)",
+      ),
+  },
+  async ({ pid, name, automationId, controlType, action, value }) => {
+    log(
+      "INFO",
+      `ui_element_action pid=${pid ?? "active"} name=${name} automationId=${automationId} action=${action}`,
+    );
+    try {
+      if (!name && !automationId) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Error: Provide at least 'name' or 'automationId' to identify the element",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const pidClause = pid
+        ? `$proc = Get-Process -Id ${pid} -ErrorAction Stop; $hwnd = $proc.MainWindowHandle`
+        : `$hwnd = [UiaHelper]::GetForegroundWindow()`;
+
+      // Build search conditions
+      const conditions: string[] = [];
+      if (automationId) {
+        conditions.push(
+          `New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, '${psEscape(automationId)}')`,
+        );
+      }
+      if (controlType) {
+        conditions.push(
+          `New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::${controlType})`,
+        );
+      }
+
+      let conditionCode: string;
+      if (conditions.length === 0) {
+        conditionCode = `$condition = [System.Windows.Automation.Condition]::TrueCondition`;
+      } else if (conditions.length === 1) {
+        conditionCode = `$condition = ${conditions[0]}`;
+      } else {
+        conditionCode = `$condition = New-Object System.Windows.Automation.AndCondition(${conditions.join(", ")})`;
+      }
+
+      const nameFilter = name
+        ? `$elements = @($elements | Where-Object { $_.Current.Name -like '*${psEscape(name)}*' })`
+        : `$elements = @($elements)`;
+
+      // Build action code based on action type
+      let actionCode: string;
+      switch (action) {
+        case "invoke":
+        case "click":
+          actionCode = `
+$invokePattern = $null
+try {
+  $invokePattern = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+} catch {}
+if ($invokePattern) {
+  $invokePattern.Invoke()
+  Write-Output "Invoked element: $($element.Current.Name) [$($element.Current.ControlType.ProgrammaticName)]"
+} else {
+  # Fallback: click at element center
+  $rect = $element.Current.BoundingRectangle
+  $cx = [int]($rect.X + $rect.Width / 2)
+  $cy = [int]($rect.Y + $rect.Height / 2)
+  Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ClickHelper {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, int dwExtraInfo);
+}
+"@
+  [ClickHelper]::SetCursorPos($cx, $cy) | Out-Null
+  [ClickHelper]::mouse_event(0x0002, 0, 0, 0, 0)
+  [ClickHelper]::mouse_event(0x0004, 0, 0, 0, 0)
+  Write-Output "Clicked element at ($cx, $cy): $($element.Current.Name)"
+}`;
+          break;
+        case "setValue":
+          actionCode = `
+try {
+  $valuePattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+  $valuePattern.SetValue('${psEscape(value ?? "")}')
+  Write-Output "Set value on element: $($element.Current.Name) = '${psEscape(value ?? "")}'"
+} catch {
+  Write-Error "Element does not support ValuePattern: $_"
+  exit 1
+}`;
+          break;
+        case "toggle":
+          actionCode = `
+try {
+  $togglePattern = $element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+  $togglePattern.Toggle()
+  $newState = $togglePattern.Current.ToggleState
+  Write-Output "Toggled element: $($element.Current.Name), new state: $newState"
+} catch {
+  Write-Error "Element does not support TogglePattern: $_"
+  exit 1
+}`;
+          break;
+        case "select":
+          actionCode = `
+try {
+  $selectPattern = $element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+  $selectPattern.Select()
+  Write-Output "Selected element: $($element.Current.Name)"
+} catch {
+  Write-Error "Element does not support SelectionItemPattern: $_"
+  exit 1
+}`;
+          break;
+        case "expand":
+          actionCode = `
+try {
+  $expandPattern = $element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+  $expandPattern.Expand()
+  Write-Output "Expanded element: $($element.Current.Name)"
+} catch {
+  Write-Error "Element does not support ExpandCollapsePattern: $_"
+  exit 1
+}`;
+          break;
+        case "collapse":
+          actionCode = `
+try {
+  $expandPattern = $element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+  $expandPattern.Collapse()
+  Write-Output "Collapsed element: $($element.Current.Name)"
+} catch {
+  Write-Error "Element does not support ExpandCollapsePattern: $_"
+  exit 1
+}`;
+          break;
+        case "scrollIntoView":
+          actionCode = `
+try {
+  $scrollItemPattern = $element.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern)
+  $scrollItemPattern.ScrollIntoView()
+  Write-Output "Scrolled element into view: $($element.Current.Name)"
+} catch {
+  Write-Error "Element does not support ScrollItemPattern: $_"
+  exit 1
+}`;
+          break;
+        default:
+          actionCode = `Write-Error "Unknown action: ${action}"; exit 1`;
+      }
+
+      const cmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaHelper {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+}
+"@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+${pidClause}
+if ($hwnd -eq [IntPtr]::Zero) {
+  Write-Error "No valid window handle found"
+  exit 1
+}
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+${conditionCode}
+$elements = $root.FindAll([System.Windows.Automation.TreeScope]::Subtree, $condition)
+${nameFilter}
+
+if ($elements.Count -eq 0) {
+  Write-Error "No matching element found with name='${psEscape(name ?? "")}' automationId='${psEscape(automationId ?? "")}' controlType='${psEscape(controlType ?? "")}'"
+  exit 1
+}
+
+$element = $elements[0]
+${actionCode}
+`;
+
+      const result = await executePowerShell(cmd, 20_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to perform action on element"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `⚠ UI自动化操作已执行: ${result.stdout}`,
+          },
+        ],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_element_action failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 24. process_list ──────────────────────────────────────────
+
+server.tool(
+  "process_list",
+  "List running processes with CPU and memory usage. Optionally filter by name or sort by resource usage.",
+  {
+    filter: z
+      .string()
+      .optional()
+      .describe("Filter processes by name (partial match, case-insensitive)"),
+    sortBy: z
+      .enum(["cpu", "memory", "name", "pid"])
+      .optional()
+      .default("memory")
+      .describe("Sort by: cpu, memory, name, or pid"),
+    top: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .default(25)
+      .describe("Number of top processes to return, default 25"),
+  },
+  async ({ filter, sortBy, top }) => {
+    log("INFO", `process_list filter=${filter} sortBy=${sortBy} top=${top}`);
+    try {
+      const sortMap: Record<string, string> = {
+        cpu: "CPU",
+        memory: "WorkingSet64",
+        name: "ProcessName",
+        pid: "Id",
+      };
+      const sortProp = sortMap[sortBy] || "WorkingSet64";
+      const descending =
+        sortBy !== "name" && sortBy !== "pid" ? "-Descending" : "";
+      const filterClause = filter
+        ? `| Where-Object { $_.ProcessName -like '*${psEscape(filter)}*' }`
+        : "";
+
+      const cmd = `
+Get-Process ${filterClause} | Sort-Object ${sortProp} ${descending} | Select-Object -First ${top} | ForEach-Object {
+  [PSCustomObject]@{
+    PID = $_.Id
+    Name = $_.ProcessName
+    'Memory(MB)' = [math]::Round($_.WorkingSet64 / 1MB, 1)
+    'CPU(s)' = if ($_.CPU) { [math]::Round($_.CPU, 1) } else { 0 }
+    Title = $_.MainWindowTitle
+    Responding = $_.Responding
+  }
+} | Format-Table -AutoSize | Out-String -Width 200
+`;
+      const result = await executePowerShell(cmd, 15_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to list processes"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: truncate(result.stdout || "No processes found."),
+          },
+        ],
+      };
+    } catch (err: any) {
+      log("ERROR", `process_list failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 25. process_kill ──────────────────────────────────────────
+
+server.tool(
+  "process_kill",
+  "Terminate a process by PID or name. ⚠ Destructive operation - use with caution.",
+  {
+    pid: z.number().optional().describe("Process ID to terminate"),
+    name: z
+      .string()
+      .optional()
+      .describe("Process name to terminate (all instances). Use with caution."),
+    force: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("Force termination (equivalent to taskkill /F)"),
+  },
+  async ({ pid, name, force }) => {
+    log("INFO", `process_kill pid=${pid} name=${name} force=${force}`);
+    try {
+      if (!pid && !name) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Error: Provide either 'pid' or 'name' to identify the process",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      let cmd: string;
+      if (pid) {
+        cmd = force
+          ? `Stop-Process -Id ${pid} -Force -ErrorAction Stop; Write-Output "⚠ 已强制终止进程 PID=${pid}"`
+          : `Stop-Process -Id ${pid} -ErrorAction Stop; Write-Output "⚠ 已终止进程 PID=${pid}"`;
+      } else {
+        cmd = force
+          ? `$procs = Get-Process -Name '${psEscape(name!)}' -ErrorAction Stop; $count = $procs.Count; Stop-Process -Name '${psEscape(name!)}' -Force -ErrorAction Stop; Write-Output "⚠ 已强制终止 $count 个 '${psEscape(name!)}' 进程"`
+          : `$procs = Get-Process -Name '${psEscape(name!)}' -ErrorAction Stop; $count = $procs.Count; Stop-Process -Name '${psEscape(name!)}' -ErrorAction Stop; Write-Output "⚠ 已终止 $count 个 '${psEscape(name!)}' 进程"`;
+      }
+
+      const result = await executePowerShell(cmd, 15_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to kill process"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `process_kill failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
+// ─── 26. system_info ───────────────────────────────────────────
+
+server.tool(
+  "system_info",
+  "Get comprehensive system information including CPU, memory, disk, network, OS version, and battery status.",
+  {
+    category: z
+      .enum(["all", "cpu", "memory", "disk", "network", "os", "battery"])
+      .optional()
+      .default("all")
+      .describe("Information category to retrieve, default 'all'"),
+  },
+  async ({ category }) => {
+    log("INFO", `system_info category=${category}`);
+    try {
+      const sections: string[] = [];
+
+      if (category === "all" || category === "os") {
+        sections.push(`
+Write-Output "=== OS ==="
+$os = Get-CimInstance Win32_OperatingSystem
+Write-Output "Name: $($os.Caption)"
+Write-Output "Version: $($os.Version)"
+Write-Output "Build: $($os.BuildNumber)"
+Write-Output "Architecture: $($os.OSArchitecture)"
+Write-Output "Install Date: $($os.InstallDate)"
+Write-Output "Last Boot: $($os.LastBootUpTime)"
+Write-Output "Computer: $($env:COMPUTERNAME)"
+Write-Output "User: $($env:USERNAME)"
+`);
+      }
+
+      if (category === "all" || category === "cpu") {
+        sections.push(`
+Write-Output "=== CPU ==="
+$cpu = Get-CimInstance Win32_Processor
+Write-Output "Name: $($cpu.Name)"
+Write-Output "Cores: $($cpu.NumberOfCores) / Threads: $($cpu.NumberOfLogicalProcessors)"
+Write-Output "Max Clock: $($cpu.MaxClockSpeed) MHz"
+$cpuLoad = (Get-CimInstance Win32_Processor).LoadPercentage
+Write-Output "Current Load: $cpuLoad%"
+`);
+      }
+
+      if (category === "all" || category === "memory") {
+        sections.push(`
+Write-Output "=== Memory ==="
+$os = Get-CimInstance Win32_OperatingSystem
+$totalGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+$freeGB = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+$usedGB = [math]::Round($totalGB - $freeGB, 2)
+$usedPercent = [math]::Round(($usedGB / $totalGB) * 100, 1)
+Write-Output "Total: $($totalGB) GB"
+Write-Output "Used: $($usedGB) GB ($usedPercent%)"
+Write-Output "Free: $($freeGB) GB"
+`);
+      }
+
+      if (category === "all" || category === "disk") {
+        sections.push(`
+Write-Output "=== Disk ==="
+Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+  $totalGB = [math]::Round($_.Size / 1GB, 2)
+  $freeGB = [math]::Round($_.FreeSpace / 1GB, 2)
+  $usedGB = [math]::Round($totalGB - $freeGB, 2)
+  $usedPercent = if ($totalGB -gt 0) { [math]::Round(($usedGB / $totalGB) * 100, 1) } else { 0 }
+  Write-Output "$($_.DeviceID) Total: $($totalGB)GB, Used: $($usedGB)GB ($usedPercent%), Free: $($freeGB)GB"
+}
+`);
+      }
+
+      if (category === "all" || category === "network") {
+        sections.push(`
+Write-Output "=== Network ==="
+Get-NetAdapter | Where-Object Status -eq Up | ForEach-Object {
+  $ip = (Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress
+  Write-Output "$($_.Name): $($_.InterfaceDescription) - $ip - Speed: $([math]::Round($_.LinkSpeed.Replace(' Gbps','').Replace(' Mbps','') * 1, 0)) $($_.LinkSpeed -replace '[0-9. ]','')"
+}
+`);
+      }
+
+      if (category === "all" || category === "battery") {
+        sections.push(`
+Write-Output "=== Battery ==="
+$battery = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+if ($battery) {
+  Write-Output "Status: $($battery.Status)"
+  Write-Output "Charge: $($battery.EstimatedChargeRemaining)%"
+  $runtime = $battery.EstimatedRunTime
+  if ($runtime -and $runtime -lt 71582788) {
+    Write-Output "Runtime: $([math]::Round($runtime / 60, 1)) hours"
+  }
+} else {
+  Write-Output "No battery detected (desktop)"
+}
+`);
+      }
+
+      const cmd = sections.join("\n");
+      const result = await executePowerShell(cmd, 20_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to get system info"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: result.stdout }],
+      };
+    } catch (err: any) {
+      log("ERROR", `system_info failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
     }
   },
 );

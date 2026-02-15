@@ -2,6 +2,7 @@
 using System.Data;
 using System.Windows;
 using AIChat.App.Services;
+using Application = System.Windows.Application;
 
 namespace AIChat.App;
 

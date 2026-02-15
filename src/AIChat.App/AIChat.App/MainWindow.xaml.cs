@@ -4,11 +4,13 @@ using System.Linq;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
+using Microsoft.Win32;
 using AIChat.App.AppBar;
 using AIChat.App.Bridge;
 using AIChat.App.Models;
 using AIChat.App.Services;
 using AIChat.App.Services.AIProvider;
+using Forms = System.Windows.Forms;
 
 namespace AIChat.App;
 
@@ -27,6 +29,8 @@ public partial class MainWindow : Window
     private OpenAICompatibleProvider? _aiProvider;
     private string _currentMode = "appbar";
     private bool _isShuttingDown;
+    private bool _reallyClosing;
+    private Forms.NotifyIcon? _notifyIcon;
 
     private readonly string _runtimeBasePath;
     private readonly string _configBasePath;
@@ -108,11 +112,11 @@ public partial class MainWindow : Window
 
             if (_currentMode == "appbar")
             {
-                _appBarManager.Register(settings.Sidebar.Width);
+                _appBarManager.Register(settings.Sidebar.Width, settings.Sidebar.Monitor);
             }
             else
             {
-                _floatingManager.Activate(settings.Sidebar.Width);
+                _floatingManager.Activate(settings.Sidebar.Width, settings.Sidebar.Monitor);
             }
 
             // Initialize WebView2
@@ -175,12 +179,25 @@ public partial class MainWindow : Window
             _bridge.SendConfigUpdate(BuildFrontendConfig());
             HandleGetConversations();
             LocalLogger.Info("Initial config pushed to frontend.");
+
+            // ─── System Tray Icon ────────────────────────
+            InitializeNotifyIcon();
+
+            // ─── Start Minimized ────────────────────────
+            if (settings.Sidebar.StartMinimized)
+            {
+                LocalLogger.Info("StartMinimized enabled, hiding window to tray.");
+                Hide();
+            }
+
+            // ─── Start With Windows (ensure registry matches setting) ────────────────────────
+            ApplyStartWithWindows(settings.Sidebar.StartWithWindows);
         }
         catch (Exception ex)
         {
             LocalLogger.Error("MainWindow_Loaded failed.", ex);
             System.Diagnostics.Debug.WriteLine($"Initialization error: {ex}");
-            MessageBox.Show($"初始化失败: {ex.Message}", "AIChat Error",
+            System.Windows.MessageBox.Show($"初始化失败: {ex.Message}", "AIChat Error",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -197,9 +214,22 @@ public partial class MainWindow : Window
                     var payload = JsonSerializer.Deserialize<JsonElement>(
                         JsonSerializer.Serialize(e.Payload));
                     var content = payload.GetProperty("content").GetString();
+                    List<AIChat.App.Services.AIProvider.ImageAttachment>? images = null;
+                    if (payload.TryGetProperty("images", out var imagesElement) && imagesElement.ValueKind == JsonValueKind.Array)
+                    {
+                        images = new();
+                        foreach (var imgEl in imagesElement.EnumerateArray())
+                        {
+                            images.Add(new AIChat.App.Services.AIProvider.ImageAttachment
+                            {
+                                Data = imgEl.GetProperty("data").GetString() ?? "",
+                                MimeType = imgEl.GetProperty("mimeType").GetString() ?? "image/png"
+                            });
+                        }
+                    }
                     if (!string.IsNullOrEmpty(content) && _orchestrator != null)
                     {
-                        await _orchestrator.ProcessUserMessageAsync(content);
+                        await _orchestrator.ProcessUserMessageAsync(content, images);
                         HandleGetConversations();
                     }
                     break;
@@ -225,6 +255,14 @@ public partial class MainWindow : Window
 
                 case "cancel":
                     _orchestrator?.Cancel();
+                    break;
+
+                case "regenerate":
+                    await HandleRegenerate(e.Payload);
+                    break;
+
+                case "tool_confirm_response":
+                    HandleToolConfirmResponse(e.Payload);
                     break;
 
                 case "update_config":
@@ -274,6 +312,7 @@ public partial class MainWindow : Window
         var searxngUrlChanged = false;
         var visionConfigChanged = false;
         var mcpConfigChanged = false;
+        var startWithWindowsChanged = false;
 
         if (update.TryGetProperty("settingsJson", out var settingsJsonEl) &&
             settingsJsonEl.ValueKind == JsonValueKind.String)
@@ -442,7 +481,9 @@ public partial class MainWindow : Window
         if (update.TryGetProperty("startWithWindows", out var startWinEl) &&
             (startWinEl.ValueKind == JsonValueKind.True || startWinEl.ValueKind == JsonValueKind.False))
         {
-            settings.Sidebar.StartWithWindows = startWinEl.GetBoolean();
+            var nextStartWithWindows = startWinEl.GetBoolean();
+            startWithWindowsChanged = settings.Sidebar.StartWithWindows != nextStartWithWindows;
+            settings.Sidebar.StartWithWindows = nextStartWithWindows;
         }
 
         if (update.TryGetProperty("startMinimized", out var startMinEl) &&
@@ -469,6 +510,11 @@ public partial class MainWindow : Window
 
         await _settingsManager.SaveSettingsAsync();
         LocalLogger.Info("Settings saved to disk.");
+
+        if (startWithWindowsChanged)
+        {
+            ApplyStartWithWindows(settings.Sidebar.StartWithWindows);
+        }
 
         if (SyncVisionConfigIntoMcpConfig(settings.AI.Vision))
         {
@@ -657,14 +703,15 @@ public partial class MainWindow : Window
     private void ApplySidebarWidth(int width)
     {
         LocalLogger.Info($"ApplySidebarWidth width={width}, mode={_currentMode}");
+        var monitorIndex = _settingsManager?.Settings.Sidebar.Monitor ?? -1;
         if (_currentMode == "appbar")
         {
             _appBarManager?.Unregister();
-            _appBarManager?.Register(width);
+            _appBarManager?.Register(width, monitorIndex);
         }
         else
         {
-            _floatingManager?.Activate(width);
+            _floatingManager?.Activate(width, monitorIndex);
         }
     }
 
@@ -687,13 +734,14 @@ public partial class MainWindow : Window
 
         _currentMode = newMode;
 
+        var monitorIndex = _settingsManager?.Settings.Sidebar.Monitor ?? -1;
         if (newMode == "appbar")
         {
-            _appBarManager?.Register(width);
+            _appBarManager?.Register(width, monitorIndex);
         }
         else
         {
-            _floatingManager?.Activate(width);
+            _floatingManager?.Activate(width, monitorIndex);
         }
 
         if (_settingsManager != null)
@@ -732,12 +780,20 @@ public partial class MainWindow : Window
 
     private void Close_Click(object sender, RoutedEventArgs e)
     {
-        LocalLogger.Info("Close_Click invoked.");
-        Close();
+        LocalLogger.Info("Close_Click invoked — hiding to tray.");
+        Hide();
     }
 
     private async void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        // If not explicitly exiting via tray menu, hide to tray instead
+        if (!_reallyClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+
         if (_isShuttingDown) return;
 
         e.Cancel = true;
@@ -745,7 +801,10 @@ public partial class MainWindow : Window
 
         try
         {
-            LocalLogger.Info("MainWindow_Closing start.");
+            LocalLogger.Info("MainWindow_Closing start (real exit).");
+            _notifyIcon?.Dispose();
+            _notifyIcon = null;
+
             _appBarManager?.Dispose();
             _floatingManager?.Deactivate();
             _aiProvider?.Dispose();
@@ -772,7 +831,192 @@ public partial class MainWindow : Window
         {
             LocalLogger.Info("MainWindow_Closing done. App shutdown.");
             Closing -= MainWindow_Closing;
-            Application.Current.Shutdown();
+            System.Windows.Application.Current.Shutdown();
+        }
+    }
+
+    // ─── System Tray ────────────────────────
+
+    private void InitializeNotifyIcon()
+    {
+        _notifyIcon = new Forms.NotifyIcon
+        {
+            Text = "AIChat",
+            Visible = true
+        };
+
+        // Create a simple icon programmatically (blue circle with "AI" text)
+        _notifyIcon.Icon = CreateTrayIcon();
+
+        // Right-click context menu
+        var contextMenu = new Forms.ContextMenuStrip();
+        contextMenu.Items.Add("显示窗口", null, (_, _) => Dispatcher.Invoke(ShowFromTray));
+        contextMenu.Items.Add(new Forms.ToolStripSeparator());
+        contextMenu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(ExitFromTray));
+        _notifyIcon.ContextMenuStrip = contextMenu;
+
+        // Double-click to show
+        _notifyIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
+
+        LocalLogger.Info("NotifyIcon initialized.");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private static System.Drawing.Icon CreateTrayIcon()
+    {
+        // Create a 32x32 icon with "AI" text
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(System.Drawing.Color.Transparent);
+
+            // Dark blue circle background
+            using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(59, 130, 246));
+            g.FillEllipse(brush, 1, 1, 30, 30);
+
+            // "AI" text
+            using var font = new System.Drawing.Font("Segoe UI", 11, System.Drawing.FontStyle.Bold);
+            using var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+            var sf = new System.Drawing.StringFormat
+            {
+                Alignment = System.Drawing.StringAlignment.Center,
+                LineAlignment = System.Drawing.StringAlignment.Center
+            };
+            g.DrawString("AI", font, textBrush, new System.Drawing.RectangleF(0, 0, 32, 32), sf);
+        }
+        var hIcon = bmp.GetHicon();
+        // Icon.FromHandle does not take ownership; clone it so we can release the unmanaged handle
+        var tempIcon = System.Drawing.Icon.FromHandle(hIcon);
+        var clonedIcon = (System.Drawing.Icon)tempIcon.Clone();
+        tempIcon.Dispose();
+        DestroyIcon(hIcon);
+        return clonedIcon;
+    }
+
+    private void ShowFromTray()
+    {
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+
+        // Re-apply sidebar mode after showing
+        if (_currentMode == "appbar" && _appBarManager != null && _settingsManager != null)
+        {
+            _appBarManager.Register(_settingsManager.Settings.Sidebar.Width, _settingsManager.Settings.Sidebar.Monitor);
+        }
+
+        LocalLogger.Info("Window restored from tray.");
+    }
+
+    private void ExitFromTray()
+    {
+        _reallyClosing = true;
+        Close();
+    }
+
+    // ─── Auto-Start with Windows ────────────────────────
+
+    private const string AutoStartRegistryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private const string AutoStartAppName = "AIChat";
+
+    private static void ApplyStartWithWindows(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(AutoStartRegistryKey, writable: true);
+            if (key == null) return;
+
+            if (enable)
+            {
+                var exePath = Environment.ProcessPath ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    key.SetValue(AutoStartAppName, $"\"{exePath}\"");
+                    LocalLogger.Info($"Auto-start enabled: {exePath}");
+                }
+            }
+            else
+            {
+                if (key.GetValue(AutoStartAppName) != null)
+                {
+                    key.DeleteValue(AutoStartAppName, throwOnMissingValue: false);
+                    LocalLogger.Info("Auto-start disabled.");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("ApplyStartWithWindows error.", ex);
+        }
+    }
+
+    // ─── Tool Confirmation Handler ────────────────────────
+
+    private void HandleToolConfirmResponse(object? payload)
+    {
+        try
+        {
+            var json = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+                System.Text.Json.JsonSerializer.Serialize(payload));
+            var toolCallId = json.GetProperty("id").GetString();
+            var approved = json.GetProperty("approved").GetBoolean();
+            if (!string.IsNullOrEmpty(toolCallId) && _orchestrator != null)
+            {
+                _orchestrator.HandleToolConfirmResponse(toolCallId, approved);
+            }
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleToolConfirmResponse error.", ex);
+        }
+    }
+
+    // ─── Regenerate Handler ────────────────────────
+
+    private async Task HandleRegenerate(object? payload)
+    {
+        try
+        {
+            var json = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+                System.Text.Json.JsonSerializer.Serialize(payload));
+            var messageId = json.GetProperty("messageId").GetString();
+            if (string.IsNullOrEmpty(messageId) || _conversationManager == null || _orchestrator == null) return;
+
+            // Remove the target message and all subsequent messages
+            var msgs = _conversationManager.Current.Messages;
+            var idx = msgs.FindIndex(m => m.Id == messageId);
+            if (idx < 0) return;
+
+            // Find the last user message before the target
+            string? lastUserContent = null;
+            List<AIChat.App.Services.AIProvider.ImageAttachment>? lastUserImages = null;
+            for (int i = idx - 1; i >= 0; i--)
+            {
+                if (msgs[i].Role == "user")
+                {
+                    lastUserContent = msgs[i].Content;
+                    lastUserImages = msgs[i].Images;
+                    break;
+                }
+            }
+
+            // Remove from target message onward
+            msgs.RemoveRange(idx, msgs.Count - idx);
+            await _conversationManager.SaveCurrentAsync();
+
+            if (!string.IsNullOrEmpty(lastUserContent))
+            {
+                // Re-process the last user message
+                await _orchestrator.ProcessUserMessageAsync(lastUserContent, lastUserImages);
+                HandleGetConversations();
+            }
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleRegenerate error.", ex);
         }
     }
 

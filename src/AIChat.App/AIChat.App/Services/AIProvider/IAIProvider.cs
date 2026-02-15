@@ -50,7 +50,12 @@ public class ChatChunk
 public class ProviderMessage
 {
     public string Role { get; set; } = "user";
-    public string? Content { get; set; }
+
+    /// <summary>
+    /// Message content. Can be a string (text only) or a List&lt;object&gt; (multimodal content parts).
+    /// When multimodal, each element is a Dictionary with {type, text} or {type, image_url: {url}}.
+    /// </summary>
+    public object? Content { get; set; }
 
     [JsonPropertyName("reasoning_content")]
     public string? ReasoningContent { get; set; }
@@ -60,6 +65,42 @@ public class ProviderMessage
 
     [JsonPropertyName("tool_call_id")]
     public string? ToolCallId { get; set; }
+
+    /// <summary>
+    /// Helper to build multimodal content with text and images.
+    /// </summary>
+    public static object BuildMultimodalContent(string text, List<ImageAttachment> images)
+    {
+        var parts = new List<object>();
+        if (!string.IsNullOrEmpty(text))
+        {
+            parts.Add(new Dictionary<string, object> { ["type"] = "text", ["text"] = text });
+        }
+        foreach (var img in images)
+        {
+            var dataUrl = img.Data.StartsWith("data:")
+                ? img.Data
+                : $"data:{img.MimeType};base64,{img.Data}";
+            parts.Add(new Dictionary<string, object>
+            {
+                ["type"] = "image_url",
+                ["image_url"] = new Dictionary<string, string> { ["url"] = dataUrl }
+            });
+        }
+        return parts;
+    }
+}
+
+/// <summary>
+/// Image attachment for multimodal messages.
+/// </summary>
+public class ImageAttachment
+{
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = ""; // base64 data (without data: prefix)
+
+    [JsonPropertyName("mimeType")]
+    public string MimeType { get; set; } = "image/png";
 }
 
 public class ProviderTool

@@ -79,7 +79,16 @@ if errorlevel 1 goto :fail
 call :build_node_project "src\mcp-window-manager" "MCP 窗口管理服务"
 if errorlevel 1 goto :fail
 
+call :build_node_project "src\mcp-office-automation" "MCP 办公文档处理服务"
+if errorlevel 1 goto :fail
+
 call :build_node_project "src\mcp-dev-tools" "MCP 开发工具服务"
+if errorlevel 1 goto :fail
+
+call :build_node_project "src\mcp-browser" "MCP 浏览器自动化服务"
+if errorlevel 1 goto :fail
+
+call :build_node_project "src\mcp-system-tools" "MCP 系统工具服务"
 if errorlevel 1 goto :fail
 
 call :build_node_project "src\AIChat.ChatUI" "前端 ChatUI"
@@ -204,7 +213,16 @@ if errorlevel 1 exit /b 1
 call :copy_mcp_service "window-manager" "src\mcp-window-manager\dist\index.mjs" "窗口管理：列出窗口、窗口置顶、分屏布局、截图、系统通知、UI自动化"
 if errorlevel 1 exit /b 1
 
+call :copy_mcp_service "office-automation" "src\mcp-office-automation\dist\index.cjs" "办公文档处理：PDF提取合并分割、Excel读取筛选、Word提取、PPT提取、文档格式转换"
+if errorlevel 1 exit /b 1
+
 call :copy_mcp_service "dev-tools" "src\mcp-dev-tools\dist\index.mjs" "开发工具：运行代码片段、Git版本控制、环境变量管理、API接口测试"
+if errorlevel 1 exit /b 1
+
+call :copy_mcp_service "browser" "src\mcp-browser\dist\index.mjs" "浏览器自动化：打开网页、导航、点击、输入、截图、提取内容（基于Playwright）"
+if errorlevel 1 exit /b 1
+
+call :copy_mcp_service "system-tools" "src\mcp-system-tools\dist\index.mjs" "系统工具：定时任务管理、系统音量控制、文字转语音、媒体播放控制"
 if errorlevel 1 exit /b 1
 
 echo [STEP] 复制前端构建产物到 EXE 同级 ui 目录
@@ -226,50 +244,42 @@ set "SVC_ENV=%~4"
 
 set "SRC_ENTRY=%ROOT%\%SRC_REL%"
 set "SVC_DIR=%MCP_OUT%\%SVC_NAME%"
-set "MANIFEST_TMP=%TEMP%\aichat_manifest_%SVC_NAME%.json"
+for %%F in ("%SRC_ENTRY%") do set "ENTRY_FILE=%%~nxF"
 
 if not exist "%SRC_ENTRY%" (
     echo [ERROR] MCP 构建产物不存在: %SRC_ENTRY%
     exit /b 1
 )
 
-if exist "%MANIFEST_TMP%" del /Q "%MANIFEST_TMP%" >nul 2>&1
-if exist "%SVC_DIR%\mcp-manifest.json" copy /Y "%SVC_DIR%\mcp-manifest.json" "%MANIFEST_TMP%" >nul
-
 if exist "%SVC_DIR%" rmdir /S /Q "%SVC_DIR%"
 if not exist "%SVC_DIR%" mkdir "%SVC_DIR%"
 
-copy /Y "%SRC_ENTRY%" "%SVC_DIR%\index.mjs" >nul
+copy /Y "%SRC_ENTRY%" "%SVC_DIR%\%ENTRY_FILE%" >nul
 if errorlevel 1 (
     echo [ERROR] 复制 MCP 单文件失败: %SVC_NAME%
     exit /b 1
 )
 
-if exist "%MANIFEST_TMP%" (
-    copy /Y "%MANIFEST_TMP%" "%SVC_DIR%\mcp-manifest.json" >nul
-    del /Q "%MANIFEST_TMP%" >nul 2>&1
+if "%SVC_ENV%"=="" (
+    > "%SVC_DIR%\mcp-manifest.json" (
+        echo {
+        echo   "name": "%SVC_NAME%",
+        echo   "description": "%SVC_DESC%"
+        echo }
+    )
 ) else (
-    if "%SVC_ENV%"=="" (
-        > "%SVC_DIR%\mcp-manifest.json" (
-            echo {
-            echo   "name": "%SVC_NAME%",
-            echo   "description": "%SVC_DESC%"
-            echo }
-        )
-    ) else (
-        for /f "tokens=1,2 delims==" %%K in ("%SVC_ENV%") do (
-            set "ENV_KEY=%%K"
-            set "ENV_VAL=%%L"
-        )
-        > "%SVC_DIR%\mcp-manifest.json" (
-            echo {
-            echo   "name": "%SVC_NAME%",
-            echo   "description": "%SVC_DESC%",
-            echo   "env": {
-            echo     "!ENV_KEY!": "!ENV_VAL!"
-            echo   }
-            echo }
-        )
+    for /f "tokens=1,2 delims==" %%K in ("%SVC_ENV%") do (
+        set "ENV_KEY=%%K"
+        set "ENV_VAL=%%L"
+    )
+    > "%SVC_DIR%\mcp-manifest.json" (
+        echo {
+        echo   "name": "%SVC_NAME%",
+        echo   "description": "%SVC_DESC%",
+        echo   "env": {
+        echo     "!ENV_KEY!": "!ENV_VAL!"
+        echo   }
+        echo }
     )
 )
 

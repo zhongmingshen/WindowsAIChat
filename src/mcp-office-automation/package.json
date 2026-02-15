@@ -1,0 +1,27 @@
+{
+  "name": "mcp-office-automation",
+  "version": "1.0.0",
+  "description": "MCP server for office document automation: PDF extraction/merge/split, Excel read/filter, Word extraction, and format conversion",
+  "type": "module",
+  "main": "dist/index.cjs",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node18 --outfile=dist/index.cjs",
+    "start": "node dist/index.cjs",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.8.0",
+    "pdf-lib": "^1.17.1",
+    "pdf-parse": "^1.1.1",
+    "xlsx": "^0.18.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.57",
+    "esbuild": "^0.25.10",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
