@@ -1,0 +1,85 @@
+{
+  "category": "wifi",
+  "name": "WiFi 网络连接问题",
+  "description": "诊断 WiFi 无法连接、频繁断连或网速异常",
+  "common_symptoms": [
+    "连不上WiFi",
+    "WiFi频繁断连",
+    "网速很慢",
+    "无法上网",
+    "WiFi图标显示无网络",
+    "DNS解析失败"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是完全连不上还是连上了但没网？",
+        "其他设备能正常上网吗？",
+        "是所有WiFi都连不上还是特定的？",
+        "最近有改过什么设置吗？"
+      ],
+      "purpose": "区分是路由器/ISP问题还是电脑本身问题"
+    },
+    {
+      "step": 2,
+      "title": "检查 WiFi 适配器状态",
+      "check_command": "Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\\.11|WLAN' -or $_.Name -match 'Wi-Fi|WLAN' } | Select-Object Name, Status, InterfaceDescription, LinkSpeed | ConvertTo-Json",
+      "expected": "Status 应为 Up",
+      "fix_if_abnormal": {
+        "command": "Get-NetAdapter | Where-Object { $_.Name -match 'Wi-Fi|WLAN' } | Enable-NetAdapter -Confirm:$false",
+        "requireAdmin": true,
+        "description": "启用 WiFi 适配器"
+      }
+    },
+    {
+      "step": 3,
+      "title": "检查 WiFi 连接情况",
+      "check_command": "netsh wlan show interfaces",
+      "expected": "State 应为 connected，关注 SSID 和 Signal 强度"
+    },
+    {
+      "step": 4,
+      "title": "检查 IP 地址配置",
+      "check_command": "Get-NetIPAddress -InterfaceAlias 'Wi*' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object IPAddress, PrefixLength | ConvertTo-Json",
+      "expected": "应有正常 IP（非 169.254.x.x 自动私有地址）",
+      "fix_if_abnormal": {
+        "command": "ipconfig /release *Wi*; Start-Sleep 2; ipconfig /renew *Wi*",
+        "requireAdmin": false,
+        "description": "重新获取 IP 地址(DHCP)"
+      }
+    },
+    {
+      "step": 5,
+      "title": "测试 DNS 和网络连通性",
+      "check_command": "$dns = Resolve-DnsName www.baidu.com -ErrorAction SilentlyContinue; $ping = Test-Connection -ComputerName www.baidu.com -Count 2 -ErrorAction SilentlyContinue; @{ DNS=if($dns){'OK'}else{'FAIL'}; Ping=if($ping){ 'OK, RTT=' + [math]::Round(($ping | Measure-Object -Property Latency -Average).Average) + 'ms' }else{'FAIL'} } | ConvertTo-Json",
+      "expected": "DNS 和 Ping 都应为 OK",
+      "fix_if_abnormal": {
+        "command": "Set-DnsClientServerAddress -InterfaceAlias 'Wi*' -ServerAddresses ('223.5.5.5','114.114.114.114')",
+        "requireAdmin": true,
+        "description": "切换 DNS 服务器为阿里DNS(223.5.5.5)和114DNS"
+      }
+    },
+    {
+      "step": 6,
+      "title": "扫描可用网络",
+      "check_command": "netsh wlan show networks mode=bssid | Select-String 'SSID|Signal|Authentication' | Select-Object -First 30",
+      "purpose": "查看附近有哪些 WiFi 网络可用"
+    },
+    {
+      "step": 7,
+      "title": "查看网络相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='WLAN-AutoConfig', level='Error', hours=24)",
+      "purpose": "获取 WiFi 驱动/连接层面的错误"
+    }
+  ],
+  "common_fixes": [
+    "重启 WiFi：关闭再开启 WiFi 开关，或执行 Restart-NetAdapter -Name 'Wi-Fi'",
+    "忘记网络重连：设置→网络→WiFi→管理已知网络→忘记，然后重新输入密码连接",
+    "重置网络协议栈：netsh winsock reset && netsh int ip reset (需管理员+重启)",
+    "刷新DNS缓存：ipconfig /flushdns",
+    "检查飞行模式：确保飞行模式未开启",
+    "更新无线网卡驱动：设备管理器→网络适配器→右键更新驱动"
+  ]
+}

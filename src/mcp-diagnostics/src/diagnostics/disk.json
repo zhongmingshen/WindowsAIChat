@@ -1,0 +1,65 @@
+{
+  "category": "disk",
+  "name": "磁盘问题",
+  "description": "诊断磁盘空间不足、读写缓慢或磁盘健康异常",
+  "common_symptoms": [
+    "C盘满了",
+    "磁盘空间不足",
+    "电脑变慢",
+    "硬盘响声异常",
+    "文件读写慢",
+    "磁盘使用率100%"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是空间不足还是读写慢？",
+        "是哪个盘的问题？",
+        "最近有安装过大型软件吗？",
+        "是SSD还是机械硬盘？"
+      ],
+      "purpose": "区分空间问题和性能问题"
+    },
+    {
+      "step": 2,
+      "title": "检查磁盘空间",
+      "check_command": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { @{ Drive=$_.DeviceID; TotalGB=[math]::Round($_.Size/1GB,1); FreeGB=[math]::Round($_.FreeSpace/1GB,1); UsedPercent=[math]::Round(($_.Size-$_.FreeSpace)/$_.Size*100,1); FileSystem=$_.FileSystem } } | ConvertTo-Json",
+      "expected": "各分区剩余空间应 > 10%"
+    },
+    {
+      "step": 3,
+      "title": "查找大文件/可清理空间",
+      "check_command": "$temp = (Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; $dl = (Get-ChildItem ([Environment]::GetFolderPath('UserProfile')+'\\Downloads') -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; @{ TempFolderMB=[math]::Round($temp/1MB); DownloadsFolderMB=[math]::Round($dl/1MB) } | ConvertTo-Json",
+      "purpose": "分析可回收空间"
+    },
+    {
+      "step": 4,
+      "title": "检查磁盘健康状态",
+      "check_command": "Get-PhysicalDisk | Select-Object FriendlyName, MediaType, HealthStatus, OperationalStatus, @{N='SizeGB';E={[math]::Round($_.Size/1GB,1)}} | ConvertTo-Json",
+      "expected": "HealthStatus 应为 Healthy"
+    },
+    {
+      "step": 5,
+      "title": "检查磁盘 SMART 数据",
+      "check_command": "Get-PhysicalDisk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue | Select-Object DeviceId, Temperature, ReadErrorsTotal, WriteErrorsTotal, PowerOnHours | ConvertTo-Json",
+      "expected": "读写错误应为0，温度应正常"
+    },
+    {
+      "step": 6,
+      "title": "查看磁盘相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='Disk', level='Error', hours=72)",
+      "purpose": "获取磁盘层面的错误"
+    }
+  ],
+  "common_fixes": [
+    "清理临时文件：Remove-Item $env:TEMP\\* -Recurse -Force",
+    "运行磁盘清理：cleanmgr /d C",
+    "清理 Windows 更新缓存：Dism /Online /Cleanup-Image /StartComponentCleanup (需管理员)",
+    "清空回收站",
+    "碎片整理(HDD)：Optimize-Volume -DriveLetter C -Defrag",
+    "TRIM优化(SSD)：Optimize-Volume -DriveLetter C -ReTrim",
+    "文件系统检查：chkdsk C: /f (需管理员+重启)"
+  ]
+}

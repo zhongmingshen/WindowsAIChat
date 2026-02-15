@@ -1,6 +1,9 @@
 <template>
     <div class="chat-view">
         <div class="chat-toolbar">
+            <div class="privacy-indicator" v-if="privacyModeEnabled" title="隐私模式已开启 — 敏感操作需要确认">
+                🔒 隐私
+            </div>
             <div class="history-menu-wrap" :class="{ disabled: isGenerating }">
                 <button class="history-menu-btn" :disabled="isGenerating" @click="toggleHistoryMenu">
                     历史对话
@@ -56,11 +59,35 @@
         <!-- MCP management panel overlay -->
         <McpPanel :visible="showMcpPanel" @close="showMcpPanel = false" />
 
+        <!-- Clipboard history panel overlay -->
+        <ClipboardHistoryPanel :visible="showClipboardPanel" :entries="clipboardEntries" :loading="clipboardLoading"
+            @close="showClipboardPanel = false" @copy="onClipboardCopy" @pin="onClipboardPin"
+            @delete="onClipboardDelete" @clear-all="onClipboardClearAll" @search="onClipboardSearch"
+            @load-more="onClipboardLoadMore" />
+
+        <!-- Operation log viewer panel overlay -->
+        <OperationLogViewer :visible="showLogPanel" :logs="operationLogs" :loading="logLoading" :total="logTotal"
+            :stats="logStats" @close="showLogPanel = false" @export-csv="onExportCsv" @query="onLogQuery" />
+
+        <!-- Memory panel overlay -->
+        <MemoryPanel :visible="showMemoryPanel" :preferences="memoryPreferences" :loading="memoryLoading"
+            @close="showMemoryPanel = false" @edit="onMemoryEdit" @delete="onMemoryDelete"
+            @clear-all="onMemoryClearAll" />
+
         <!-- Tool confirmation dialog -->
         <ToolConfirmDialog :request="pendingConfirmation" @respond="respondToolConfirm" />
 
-        <div class="token-indicator" :title="sessionTokenUsageText">
-            {{ sessionTokenUsageText }}
+        <div class="bottom-bar">
+            <div class="panel-toggles">
+                <button class="toggle-btn" @click="openClipboardPanel()" title="剪贴板历史">📋</button>
+                <button class="toggle-btn" @click="showLogPanel = true" title="操作日志">📜</button>
+                <button class="toggle-btn" @click="showMemoryPanel = true; loadMemoryPreferences()"
+                    title="AI 记忆">🧠</button>
+            </div>
+            <BackgroundTaskBadge :tasks="backgroundTasks" />
+            <div class="token-indicator" :title="sessionTokenUsageText">
+                {{ sessionTokenUsageText }}
+            </div>
         </div>
     </div>
 </template>
@@ -74,6 +101,11 @@ import ChatInput from './ChatInput.vue'
 import SettingsPanel from './SettingsPanel.vue'
 import McpPanel from './McpPanel.vue'
 import ToolConfirmDialog from './ToolConfirmDialog.vue'
+import ClipboardHistoryPanel from './ClipboardHistoryPanel.vue'
+import OperationLogViewer from './OperationLogViewer.vue'
+import MemoryPanel from './MemoryPanel.vue'
+import BackgroundTaskBadge from './BackgroundTaskBadge.vue'
+import type { ClipboardEntry, OperationLog, UserPreference, BackgroundTask, LogStats, PrivacyModeStatus } from '@/types'
 
 const {
     messages,
@@ -99,7 +131,112 @@ const showMcpPanel = ref(false)
 const showHistoryMenu = ref(false)
 const historySearchQuery = ref('')
 const showExportMenu = ref(false)
+const showClipboardPanel = ref(false)
+const showLogPanel = ref(false)
+const showMemoryPanel = ref(false)
 const cleanups: (() => void)[] = []
+
+// ─── Mock Data (骨架阶段，后续由后端数据替换) ─────
+
+// ─── Clipboard State (TASK-0201: real data from backend) ─────
+
+const clipboardEntries = ref<ClipboardEntry[]>([])
+const clipboardLoading = ref(false)
+const clipboardPage = ref(1)
+const clipboardPageSize = 20
+const clipboardTotal = ref(0)
+const clipboardSearchQuery = ref('')
+
+// ─── Operation Log State (TASK-0203: real data from backend) ─────
+
+const operationLogs = ref<OperationLog[]>([])
+const logLoading = ref(false)
+const logTotal = ref(0)
+const logStats = ref<LogStats | null>(null)
+
+// ─── Memory State (TASK-0202: real data from backend) ─────
+
+const memoryPreferences = ref<UserPreference[]>([])
+const memoryLoading = ref(false)
+
+// ─── Privacy Mode State (TASK-0303) ─────
+
+const privacyModeEnabled = ref(false)
+
+// ─── Background Tasks State (TASK-0301: real data from backend) ─────
+
+const backgroundTasks = ref<BackgroundTask[]>([])
+
+// ─── Clipboard Event Handlers (TASK-0201: real Bridge comm) ─────
+
+function loadClipboardHistory() {
+    clipboardLoading.value = true
+    bridge.getClipboardHistory(clipboardPage.value, clipboardPageSize, clipboardSearchQuery.value)
+}
+
+function openClipboardPanel() {
+    showClipboardPanel.value = true
+    clipboardPage.value = 1
+    loadClipboardHistory()
+}
+
+function onClipboardCopy(entry: ClipboardEntry) {
+    bridge.clipboardAction('copy', entry.id)
+}
+
+function onClipboardPin(id: number) {
+    bridge.clipboardAction('pin', id)
+}
+
+function onClipboardDelete(id: number) {
+    bridge.clipboardAction('delete', id)
+}
+
+function onClipboardClearAll() {
+    bridge.clipboardAction('clear_all')
+}
+
+function onClipboardSearch(query: string) {
+    clipboardSearchQuery.value = query
+    clipboardPage.value = 1
+    loadClipboardHistory()
+}
+
+function onClipboardLoadMore() {
+    if (clipboardLoading.value) return
+    if (clipboardEntries.value.length >= clipboardTotal.value) return
+    clipboardPage.value++
+    clipboardLoading.value = true
+    bridge.getClipboardHistory(clipboardPage.value, clipboardPageSize, clipboardSearchQuery.value)
+}
+
+function onExportCsv(params: { from?: string; to?: string; riskLevel?: string | null; toolName?: string | null; status?: string | null }) {
+    bridge.exportOperationLogsCsv(params)
+}
+
+function onLogQuery(params: { from?: string; to?: string; riskLevel?: string | null; toolName?: string | null; status?: string | null; page?: number; pageSize?: number }) {
+    logLoading.value = true
+    bridge.getOperationLogs(params)
+}
+
+// ─── Memory Event Handlers (TASK-0202: real Bridge comm) ─────
+
+function loadMemoryPreferences() {
+    memoryLoading.value = true
+    bridge.getMemoryPreferences()
+}
+
+function onMemoryEdit(id: number, value: string) {
+    bridge.memoryAction('edit', id, value)
+}
+
+function onMemoryDelete(id: number) {
+    bridge.memoryAction('delete', id)
+}
+
+function onMemoryClearAll() {
+    bridge.memoryAction('clear_all')
+}
 
 const filteredConversations = computed(() => {
     const q = historySearchQuery.value.trim().toLowerCase()
@@ -158,6 +295,110 @@ onMounted(() => {
     cleanups.push(bridge.onMessage('show_mcp_panel', () => {
         showMcpPanel.value = true
     }))
+    cleanups.push(bridge.onMessage('show_clipboard_panel', () => {
+        openClipboardPanel()
+    }))
+    cleanups.push(bridge.onMessage('show_log_panel', () => {
+        showLogPanel.value = true
+        // OperationLogViewer's watch on visible handles initial load automatically
+    }))
+    cleanups.push(bridge.onMessage('show_memory_panel', () => {
+        showMemoryPanel.value = true
+        loadMemoryPreferences()
+    }))
+
+    // ─── Operation Log Bridge handlers (TASK-0203) ─────
+    cleanups.push(bridge.onMessage('operation_log_result', (payload: any) => {
+        logLoading.value = false
+        operationLogs.value = payload.logs || []
+        logTotal.value = payload.total || 0
+        if (payload.stats) {
+            logStats.value = payload.stats
+        }
+    }))
+
+    cleanups.push(bridge.onMessage('operation_log_export_result', (payload: any) => {
+        if (payload.csv) {
+            const blob = new Blob([payload.csv], { type: 'text/csv;charset=utf-8;' })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = `operation_logs_${new Date().toISOString().slice(0, 10)}.csv`
+            document.body.appendChild(a)
+            a.click()
+            document.body.removeChild(a)
+            URL.revokeObjectURL(url)
+        }
+    }))
+
+    // ─── Memory Bridge handlers (TASK-0202) ─────
+    cleanups.push(bridge.onMessage('memory_result', (payload: any) => {
+        memoryLoading.value = false
+        memoryPreferences.value = payload.preferences || []
+    }))
+
+    cleanups.push(bridge.onMessage('memory_action_result', (_payload: any) => {
+        // Action complete; data refresh is triggered by the backend automatically
+    }))
+
+    // ─── Clipboard Bridge handlers (TASK-0201) ─────
+    cleanups.push(bridge.onMessage('clipboard_history_result', (payload: any) => {
+        clipboardLoading.value = false
+        clipboardPage.value = payload.page || 1
+        if (payload.page === 1) {
+            clipboardEntries.value = payload.entries || []
+        } else {
+            // Append for load-more (deduplicate by id)
+            const existingIds = new Set(clipboardEntries.value.map(e => e.id))
+            const newEntries = (payload.entries || []).filter((e: ClipboardEntry) => !existingIds.has(e.id))
+            clipboardEntries.value = [...clipboardEntries.value, ...newEntries]
+        }
+        clipboardTotal.value = payload.total || 0
+    }))
+
+    cleanups.push(bridge.onMessage('clipboard_new_entry', (payload: any) => {
+        if (payload.entry) {
+            const existed = clipboardEntries.value.some(e => e.id === payload.entry.id)
+            // Prepend new entry to the list (avoid duplicate)
+            clipboardEntries.value = clipboardEntries.value.filter(e => e.id !== payload.entry.id)
+            clipboardEntries.value.unshift(payload.entry)
+            if (!existed) {
+                clipboardTotal.value++
+            }
+        }
+    }))
+
+    // ─── Privacy Mode Bridge handlers (TASK-0303) ─────
+    cleanups.push(bridge.onMessage('privacy_mode_status', (payload: any) => {
+        privacyModeEnabled.value = payload.enabled ?? false
+    }))
+
+    // ─── Background Tasks Bridge handlers (TASK-0301) ─────
+    cleanups.push(bridge.onMessage('background_tasks_update', (payload: any) => {
+        backgroundTasks.value = payload.tasks || []
+    }))
+
+    // Load initial background tasks from backend
+    bridge.queryBackgroundTasks()
+
+    // Navigate to conversation when Toast notification is clicked
+    cleanups.push(bridge.onMessage('navigate_to_conversation', (payload: any) => {
+        if (payload.conversationId) {
+            loadConversation(payload.conversationId)
+        }
+    }))
+
+    // Sync privacy mode from initial config
+    if (config.privacyMode?.enabled) {
+        privacyModeEnabled.value = true
+    }
+
+    // Also listen for config_update to sync privacy mode
+    cleanups.push(bridge.onMessage('config_update', (payload: any) => {
+        if (payload.privacyMode) {
+            privacyModeEnabled.value = payload.privacyMode.enabled ?? false
+        }
+    }))
 })
 
 onUnmounted(() => {
@@ -183,6 +424,21 @@ onUnmounted(() => {
     padding: var(--space-2) var(--space-3);
     border-bottom: 1px solid var(--border-primary);
     background: var(--surface-primary);
+}
+
+.privacy-indicator {
+    margin-right: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: #fecaca;
+    background: rgba(220, 38, 38, 0.2);
+    border: 1px solid rgba(220, 38, 38, 0.4);
+    user-select: none;
 }
 
 .history-menu-wrap {
@@ -353,10 +609,6 @@ onUnmounted(() => {
 }
 
 .token-indicator {
-    position: absolute;
-    right: var(--space-3);
-    bottom: calc(var(--space-2) + 2px);
-    z-index: 5;
     font-size: 11px;
     color: var(--text-secondary);
     background: color-mix(in srgb, var(--surface-primary) 92%, transparent);
@@ -368,6 +620,44 @@ onUnmounted(() => {
     overflow: hidden;
     text-overflow: ellipsis;
     pointer-events: none;
+}
+
+/* ─── Bottom Bar ──────────────────────────── */
+
+.bottom-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-1-5) var(--space-3);
+    border-top: 1px solid var(--border-primary);
+    background: var(--surface-primary);
+    flex-shrink: 0;
+}
+
+.panel-toggles {
+    display: flex;
+    gap: var(--space-1);
+}
+
+.toggle-btn {
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all var(--duration-fast) var(--easing-default);
+}
+
+.toggle-btn:hover {
+    background: var(--surface-secondary);
+    border-color: var(--accent-primary, var(--interactive-primary));
 }
 
 .export-menu-wrap {

@@ -33,10 +33,16 @@ public class ChatOrchestrator
     private readonly ConversationManager _conversationManager;
     private readonly WebViewBridge _bridge;
     private readonly int _maxToolRounds;
+    private readonly MemoryService? _memoryService;
+    private readonly DatabaseService? _databaseService;
+    private readonly BackgroundTaskManager? _taskManager;
     private CancellationTokenSource? _currentCts;
     private bool _forceOfficeRouting;
     private HashSet<string> _temporaryToolBlocklist = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingConfirmations = new();
+
+    /// <summary>隐私模式设置引用（由外部注入并可动态更新）</summary>
+    private PrivacySettings? _privacySettings;
 
     /// <summary>是否启用高危操作确认（默认开启）</summary>
     public bool SafetyConfirmationEnabled { get; set; } = true;
@@ -58,12 +64,41 @@ public class ChatOrchestrator
     /// <summary>元工具名称——AI 用它来选择想激活的 MCP 服务</summary>
     private const string MetaToolName = "select_tools";
 
-    /// <summary>获取工具的风险等级</summary>
-    private static string GetToolRiskLevel(string toolName)
+    /// <summary>内置记忆工具名称集合</summary>
+    private static readonly HashSet<string> BuiltinMemoryTools = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "memory_save", "memory_query", "memory_delete"
+    };
+
+    /// <summary>获取工具的风险等级（考虑隐私模式）</summary>
+    private string GetToolRiskLevel(string toolName)
+    {
+        var baseLevel = GetBaseToolRiskLevel(toolName);
+
+        // 隐私模式下：AlwaysConfirmTools 列表中的工具提升到至少 system 级别
+        if (_privacySettings?.Enabled == true &&
+            _privacySettings.AlwaysConfirmTools.Contains(toolName, StringComparer.OrdinalIgnoreCase))
+        {
+            if (baseLevel == "safe")
+                return "system";
+        }
+
+        return baseLevel;
+    }
+
+    /// <summary>获取工具的基础风险等级（不考虑隐私模式）</summary>
+    private static string GetBaseToolRiskLevel(string toolName)
     {
         if (DestructiveTools.Contains(toolName)) return "destructive";
         if (SystemTools.Contains(toolName)) return "system";
         return "safe";
+    }
+
+    /// <summary>设置/更新隐私模式配置</summary>
+    public void SetPrivacySettings(PrivacySettings? settings)
+    {
+        _privacySettings = settings;
+        LocalLogger.Info($"ChatOrchestrator privacy mode updated: enabled={settings?.Enabled}");
     }
 
     /// <summary>处理前端返回的工具确认结果</summary>
@@ -85,13 +120,19 @@ public class ChatOrchestrator
         McpManagerService mcpManager,
         ConversationManager conversationManager,
         WebViewBridge bridge,
-        int maxToolRounds = 40)
+        int maxToolRounds = 40,
+        MemoryService? memoryService = null,
+        DatabaseService? databaseService = null,
+        BackgroundTaskManager? taskManager = null)
     {
         _aiProvider = aiProvider;
         _mcpManager = mcpManager;
         _conversationManager = conversationManager;
         _bridge = bridge;
         _maxToolRounds = maxToolRounds;
+        _memoryService = memoryService;
+        _databaseService = databaseService;
+        _taskManager = taskManager;
     }
 
     /// <summary>
@@ -277,6 +318,34 @@ public class ChatOrchestrator
                             {
                                 Role = "tool",
                                 Content = result,
+                                ToolCallId = tc.Id
+                            });
+                        }
+                        // ─── 内置记忆工具（不经过 MCP）────
+                        else if (BuiltinMemoryTools.Contains(tc.Function.Name) && _memoryService != null)
+                        {
+                            LocalLogger.Info($"Executing builtin memory tool id={tc.Id}, name={tc.Function.Name}");
+                            _bridge.SendToolStart(tc.Id, tc.Function.Name, tc.Function.Arguments);
+
+                            string memResult;
+                            bool memIsError = false;
+                            try
+                            {
+                                memResult = await HandleBuiltinMemoryToolAsync(tc.Function.Name, tc.Function.Arguments);
+                            }
+                            catch (Exception ex)
+                            {
+                                memResult = $"Error: {ex.Message}";
+                                memIsError = true;
+                                LocalLogger.Error($"Builtin memory tool failed: {tc.Function.Name}", ex);
+                            }
+
+                            _bridge.SendToolResult(tc.Id, memResult, memIsError);
+                            UpdateToolCallStatus(assistantMsg, tc.Id, memResult, memIsError);
+                            _conversationManager.AddMessage(new ChatMessage
+                            {
+                                Role = "tool",
+                                Content = memResult,
                                 ToolCallId = tc.Id
                             });
                         }
@@ -593,6 +662,68 @@ public class ChatOrchestrator
             });
         }
 
+        // ─── 内置记忆工具（不经过 MCP）────────
+        if (_memoryService != null)
+        {
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "memory_save",
+                    Description = "保存用户偏好。当发现用户反复做某件事或明确要求记住某个设置时使用。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            key = new { type = "string", description = "偏好键名（snake_case），如 default_export_path" },
+                            value = new { type = "string", description = "偏好值" }
+                        },
+                        required = new[] { "key", "value" }
+                    }
+                }
+            });
+
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "memory_query",
+                    Description = "查询已保存的用户偏好。key 为空时返回所有偏好。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            key = new { type = "string", description = "要查询的偏好键名，留空查询全部" }
+                        },
+                        required = Array.Empty<string>()
+                    }
+                }
+            });
+
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "memory_delete",
+                    Description = "删除用户偏好。用户要求忘记某个设置时使用。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            key = new { type = "string", description = "要删除的偏好键名" }
+                        },
+                        required = new[] { "key" }
+                    }
+                }
+            });
+        }
+
         LocalLogger.Info($"BuildToolList done. total={tools.Count}, activated={_mcpManager.GetActivatedTools().Count}");
 
         return tools;
@@ -604,6 +735,25 @@ public class ChatOrchestrator
 
         // 系统提示词 + MCP 服务概览
         var systemContent = SystemPrompt.Get() + "\n\n" + _mcpManager.GenerateToolSummaryPrompt();
+
+        // 注入用户偏好上下文和记忆管理指令
+        if (_memoryService != null)
+        {
+            try
+            {
+                var preferenceContext = _memoryService.BuildPreferenceContextAsync().GetAwaiter().GetResult();
+                if (!string.IsNullOrEmpty(preferenceContext))
+                {
+                    systemContent += preferenceContext;
+                }
+                systemContent += MemoryService.GetMemoryInstructions();
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.Error("Failed to inject memory context.", ex);
+            }
+        }
+
         messages.Add(new ProviderMessage { Role = "system", Content = systemContent });
 
         if (_forceOfficeRouting)
@@ -666,8 +816,12 @@ public class ChatOrchestrator
         public DateTime LastActiveScreenshotAt = DateTime.MinValue;
     }
 
+    /// <summary>Background task detection threshold in milliseconds.</summary>
+    private const int BackgroundTaskThresholdMs = 5000;
+
     /// <summary>
     /// Execute a safe tool call (no confirmation needed). Used for parallel execution.
+    /// Automatically registers as a background task if execution exceeds 5 seconds.
     /// </summary>
     private async Task ExecuteToolCallAsync(
         ProviderToolCall tc, ChatMessage assistantMsg, CancellationToken ct)
@@ -675,8 +829,27 @@ public class ChatOrchestrator
         LocalLogger.Info($"Executing tool call (parallel) id={tc.Id}, name={tc.Function.Name}");
         _bridge.SendToolStart(tc.Id, tc.Function.Name, tc.Function.Arguments);
 
-        string toolResult;
+        var stopwatch = Stopwatch.StartNew();
+        string toolResult = string.Empty;
         bool isError = false;
+        string status = "success";
+        string? bgTaskId = null;
+        var bgRegistered = 0; // 0 = not registered, 1 = registered (for Interlocked)
+
+        // Start a background task detection timer
+        using var bgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var bgDelayTask = _taskManager != null
+            ? Task.Delay(BackgroundTaskThresholdMs, bgCts.Token).ContinueWith(_ =>
+            {
+                if (!bgCts.IsCancellationRequested && Interlocked.CompareExchange(ref bgRegistered, 1, 0) == 0)
+                {
+                    var convId = _conversationManager.Current?.Id ?? "";
+                    bgTaskId = _taskManager.RegisterTask($"正在执行: {tc.Function.Name}", convId);
+                    _bridge.SendBackgroundTasksUpdate(_taskManager.GetTasksForFrontend());
+                }
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default)
+            : Task.CompletedTask;
+
         try
         {
             toolResult = await _mcpManager.CallToolAsync(tc.Function.Name, tc.Function.Arguments, ct);
@@ -687,7 +860,24 @@ public class ChatOrchestrator
         {
             toolResult = $"Error: {ex.Message}";
             isError = true;
+            status = "failed";
             LocalLogger.Error($"Tool failed name={tc.Function.Name}", ex);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            bgCts.Cancel(); // Cancel the delay if it hasn't fired yet
+            await LogOperationSafeAsync(tc.Function.Name, tc.Function.Arguments, toolResult, status, (int)stopwatch.ElapsedMilliseconds);
+
+            // Complete/fail the background task if it was registered
+            if (bgTaskId != null && _taskManager != null)
+            {
+                if (isError)
+                    _taskManager.FailTask(bgTaskId, toolResult);
+                else
+                    _taskManager.CompleteTask(bgTaskId, TruncateForSummary(toolResult, 100));
+                _bridge.SendBackgroundTasksUpdate(_taskManager.GetTasksForFrontend());
+            }
         }
 
         _bridge.SendToolResult(tc.Id, toolResult, isError);
@@ -719,7 +909,25 @@ public class ChatOrchestrator
             {
                 var confirmTcs = new TaskCompletionSource<bool>();
                 _pendingConfirmations[tc.Id] = confirmTcs;
-                _bridge.SendToolConfirm(tc.Id, tc.Function.Name, tc.Function.Arguments, riskLevel);
+
+                // 对 destructive 操作尝试生成影响预览
+                if (riskLevel == "destructive")
+                {
+                    var preview = TryGetImpactPreview(tc.Function.Name, tc.Function.Arguments);
+                    if (preview != null)
+                    {
+                        _bridge.SendToolConfirmWithPreview(tc.Id, tc.Function.Name, tc.Function.Arguments, riskLevel, preview);
+                    }
+                    else
+                    {
+                        _bridge.SendToolConfirm(tc.Id, tc.Function.Name, tc.Function.Arguments, riskLevel);
+                    }
+                }
+                else
+                {
+                    _bridge.SendToolConfirm(tc.Id, tc.Function.Name, tc.Function.Arguments, riskLevel);
+                }
+
                 LocalLogger.Info($"Waiting for user confirmation: tool={tc.Function.Name}, risk={riskLevel}");
 
                 using var confirmCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -740,6 +948,7 @@ public class ChatOrchestrator
                             ToolCallId = tc.Id
                         });
                         _pendingConfirmations.TryRemove(tc.Id, out _);
+                        await LogOperationSafeAsync(tc.Function.Name, tc.Function.Arguments, denyResult, "rejected", 0);
                         return;
                     }
                 }
@@ -756,6 +965,7 @@ public class ChatOrchestrator
                         ToolCallId = tc.Id
                     });
                     _pendingConfirmations.TryRemove(tc.Id, out _);
+                    await LogOperationSafeAsync(tc.Function.Name, tc.Function.Arguments, timeoutResult, "timeout", 0);
                     return;
                 }
                 finally
@@ -768,8 +978,27 @@ public class ChatOrchestrator
         // ─── 实际工具调用 ────────────
         _bridge.SendToolStart(tc.Id, tc.Function.Name, tc.Function.Arguments);
 
-        string toolResult;
+        var stopwatch = Stopwatch.StartNew();
+        string toolResult = string.Empty;
         bool isError = false;
+        string status = "success";
+        string? bgTaskId = null;
+        var bgRegistered = 0;
+
+        // Start a background task detection timer (5s threshold)
+        using var bgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var bgDelayTask = _taskManager != null
+            ? Task.Delay(BackgroundTaskThresholdMs, bgCts.Token).ContinueWith(_ =>
+            {
+                if (!bgCts.IsCancellationRequested && Interlocked.CompareExchange(ref bgRegistered, 1, 0) == 0)
+                {
+                    var convId = _conversationManager.Current?.Id ?? "";
+                    bgTaskId = _taskManager.RegisterTask($"正在执行: {tc.Function.Name}", convId);
+                    _bridge.SendBackgroundTasksUpdate(_taskManager.GetTasksForFrontend());
+                }
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default)
+            : Task.CompletedTask;
+
         try
         {
             if (string.Equals(tc.Function.Name, "ui_click_relative", StringComparison.OrdinalIgnoreCase))
@@ -784,6 +1013,7 @@ public class ChatOrchestrator
                 {
                     toolResult = $"Error: {relativeClickError}";
                     isError = true;
+                    status = "failed";
                     LocalLogger.Warn($"ui_click_relative blocked by guard. reason={relativeClickError}");
                     _bridge.SendToolResult(tc.Id, toolResult, isError);
                     UpdateToolCallStatus(assistantMsg, tc.Id, toolResult, isError);
@@ -793,6 +1023,9 @@ public class ChatOrchestrator
                         Content = toolResult,
                         ToolCallId = tc.Id
                     });
+                    stopwatch.Stop();
+                    bgCts.Cancel();
+                    await LogOperationSafeAsync(tc.Function.Name, tc.Function.Arguments, toolResult, status, (int)stopwatch.ElapsedMilliseconds);
                     return;
                 }
             }
@@ -815,7 +1048,24 @@ public class ChatOrchestrator
         {
             toolResult = $"Error: {ex.Message}";
             isError = true;
+            status = "failed";
             LocalLogger.Error($"Tool failed name={tc.Function.Name}", ex);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            bgCts.Cancel();
+            await LogOperationSafeAsync(tc.Function.Name, tc.Function.Arguments, toolResult!, status, (int)stopwatch.ElapsedMilliseconds);
+
+            // Complete/fail the background task if it was registered
+            if (bgTaskId != null && _taskManager != null)
+            {
+                if (isError)
+                    _taskManager.FailTask(bgTaskId, toolResult!);
+                else
+                    _taskManager.CompleteTask(bgTaskId, TruncateForSummary(toolResult!, 100));
+                _bridge.SendBackgroundTasksUpdate(_taskManager.GetTasksForFrontend());
+            }
         }
 
         _bridge.SendToolResult(tc.Id, toolResult, isError);
@@ -837,6 +1087,13 @@ public class ChatOrchestrator
             info.IsError = isError;
             info.Status = isError ? "error" : "success";
         }
+    }
+
+    /// <summary>Truncate a string for background task result summary.</summary>
+    private static string TruncateForSummary(string s, int maxLen)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        return s.Length > maxLen ? s[..maxLen] + "…" : s;
     }
 
     private static bool ShouldForceOfficeRouting(string? userContent)
@@ -1176,5 +1433,181 @@ public class ChatOrchestrator
         catch
         {
         }
+    }
+
+    // ─── 内置记忆工具处理 ────────────────────────
+
+    /// <summary>处理内置记忆工具调用（不经过 MCP）</summary>
+    private async Task<string> HandleBuiltinMemoryToolAsync(string toolName, string arguments)
+    {
+        var args = JsonDocument.Parse(arguments ?? "{}").RootElement;
+
+        switch (toolName.ToLowerInvariant())
+        {
+            case "memory_save":
+                {
+                    var key = args.GetProperty("key").GetString()!;
+                    var value = args.GetProperty("value").GetString()!;
+                    await _memoryService!.SavePreferenceAsync(key, value, "learned");
+                    return $"已保存偏好: {key} = {value}";
+                }
+
+            case "memory_query":
+                {
+                    string? key = null;
+                    if (args.TryGetProperty("key", out var keyEl) && keyEl.ValueKind == JsonValueKind.String)
+                    {
+                        key = keyEl.GetString();
+                    }
+
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        var prefs = await _memoryService!.SearchPreferencesAsync(key);
+                        if (prefs.Count == 0) return $"未找到与 \"{key}\" 相关的偏好。";
+                        var sb = new StringBuilder();
+                        sb.AppendLine($"找到 {prefs.Count} 条相关偏好：");
+                        foreach (var p in prefs)
+                        {
+                            sb.AppendLine($"- {p.Key}: {p.Value} (置信度: {p.Confidence:F1}, 来源: {p.Source}, 使用: {p.UsageCount}次)");
+                        }
+                        return sb.ToString();
+                    }
+                    else
+                    {
+                        var allPrefs = await _memoryService!.GetAllPreferencesAsync();
+                        if (allPrefs.Count == 0) return "当前没有保存任何偏好。";
+                        var sb = new StringBuilder();
+                        sb.AppendLine($"所有偏好（共 {allPrefs.Count} 条）：");
+                        foreach (var p in allPrefs)
+                        {
+                            sb.AppendLine($"- {p.Key}: {p.Value} (置信度: {p.Confidence:F1}, 来源: {p.Source}, 使用: {p.UsageCount}次)");
+                        }
+                        return sb.ToString();
+                    }
+                }
+
+            case "memory_delete":
+                {
+                    var key = args.GetProperty("key").GetString()!;
+                    await _memoryService!.DeletePreferenceAsync(key);
+                    return $"已删除偏好: {key}";
+                }
+
+            default:
+                return $"Error: 未知的内置工具 {toolName}";
+        }
+    }
+
+    // ─── 审计日志辅助方法 (TASK-0203) ────────────────────────
+
+    /// <summary>
+    /// 安全地记录操作日志，不会因日志写入失败而影响主流程
+    /// </summary>
+    private async Task LogOperationSafeAsync(string toolName, string? arguments, string? result, string status, int durationMs)
+    {
+        if (_databaseService == null) return;
+        try
+        {
+            var serverName = _mcpManager.GetServerNameForTool(toolName) ?? "unknown";
+            var resultSummary = result != null && result.Length > 200 ? result[..200] + "..." : result;
+            var conversationId = _conversationManager.Current?.Id;
+
+            await _databaseService.LogOperationAsync(
+                toolName: toolName,
+                mcpServer: serverName,
+                parameters: arguments,
+                resultSummary: resultSummary,
+                riskLevel: GetToolRiskLevel(toolName),
+                status: status,
+                durationMs: durationMs,
+                conversationId: conversationId
+            );
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error($"Failed to log operation for {toolName}", ex);
+        }
+    }
+
+    /// <summary>
+    /// 尝试为 destructive 操作生成影响预览信息
+    /// </summary>
+    private static object? TryGetImpactPreview(string toolName, string arguments)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(arguments)) return null;
+
+            using var doc = JsonDocument.Parse(arguments);
+            var root = doc.RootElement;
+
+            // file_delete: 显示将要删除的文件路径
+            if (string.Equals(toolName, "file_delete", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("path", out var pathEl) && pathEl.ValueKind == JsonValueKind.String)
+                {
+                    var path = pathEl.GetString();
+                    if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
+                    {
+                        var fi = new System.IO.FileInfo(path);
+                        var sizeStr = FormatFileSize(fi.Length);
+                        return new
+                        {
+                            description = $"将要删除 1 个文件，大小 {sizeStr}",
+                            items = new[]
+                            {
+                                new
+                                {
+                                    name = fi.Name,
+                                    path = fi.FullName,
+                                    size = sizeStr,
+                                    modified = fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+
+            // process_kill: 显示将要终止的进程
+            if (string.Equals(toolName, "process_kill", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("pid", out var pidEl) && pidEl.TryGetInt32(out var pid))
+                {
+                    try
+                    {
+                        var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        return new
+                        {
+                            description = $"将要终止进程: {proc.ProcessName} (PID: {pid})",
+                            items = new[]
+                            {
+                                new
+                                {
+                                    name = proc.ProcessName,
+                                    path = $"PID: {pid}",
+                                    size = "",
+                                    modified = proc.StartTime.ToString("yyyy-MM-dd HH:mm")
+                                }
+                            }
+                        };
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Debug($"TryGetImpactPreview failed for {toolName}: {ex.Message}");
+        }
+        return null;
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+        if (bytes < 1024 * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
+        return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
     }
 }

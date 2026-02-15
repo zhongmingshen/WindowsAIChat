@@ -6,6 +6,8 @@ import type {
   ToolConfirmRequest,
   AppConfig,
   ConversationSummary,
+  HotkeyTriggeredPayload,
+  HotkeySettings,
 } from "@/types";
 
 export function useChat() {
@@ -35,6 +37,15 @@ export function useChat() {
     startMinimized: false,
     searxngUrl: "http://localhost:8888",
     searxngAutoStartDocker: true,
+    hotkeySettings: {
+      enabled: true,
+      bindings: [
+        { action: "activate", modifiers: "Ctrl+Shift", key: "Space" },
+        { action: "translate", modifiers: "Ctrl+Shift", key: "T" },
+        { action: "explain", modifiers: "Ctrl+Shift", key: "X" },
+        { action: "screenshot", modifiers: "Ctrl+Shift", key: "S" },
+      ],
+    },
     settingsJson: "",
     mcpServersJson: "",
   });
@@ -551,6 +562,8 @@ export function useChat() {
           config.searxngUrl = payload.searxngUrl;
         if (payload.searxngAutoStartDocker !== undefined)
           config.searxngAutoStartDocker = payload.searxngAutoStartDocker;
+        if (payload.hotkeySettings !== undefined)
+          config.hotkeySettings = payload.hotkeySettings;
         if (payload.settingsJson !== undefined)
           config.settingsJson = payload.settingsJson;
         if (payload.mcpServersJson !== undefined)
@@ -563,6 +576,74 @@ export function useChat() {
     applyTheme(config.theme);
     bridge.getConfig();
     bridge.getConversations();
+
+    // Handle hotkey triggered events from the C# backend
+    cleanups.push(
+      bridge.onMessage(
+        "hotkey_triggered",
+        (payload: HotkeyTriggeredPayload) => {
+          if (payload.action === "translate" && payload.selectedText) {
+            // Add user message to UI for translate action
+            messages.value.push({
+              id: "msg-" + Date.now(),
+              role: "user",
+              content: `请将以下文本翻译为中文（如果原文是中文则翻译为英文）：\n\n${payload.selectedText}`,
+              timestamp: new Date().toISOString(),
+            });
+            isGenerating.value = true;
+            resetRoundStreamState();
+          } else if (payload.action === "explain" && payload.selectedText) {
+            // Add user message to UI for explain action
+            messages.value.push({
+              id: "msg-" + Date.now(),
+              role: "user",
+              content: `请解释以下代码/文本：\n\n${payload.selectedText}`,
+              timestamp: new Date().toISOString(),
+            });
+            isGenerating.value = true;
+            resetRoundStreamState();
+          } else if (payload.action === "screenshot") {
+            messages.value.push({
+              id: "msg-" + Date.now(),
+              role: "user",
+              content: "请截取当前屏幕并分析截图内容。",
+              timestamp: new Date().toISOString(),
+            });
+            isGenerating.value = true;
+            resetRoundStreamState();
+          }
+          // 'activate' action is handled in C# side (show/hide window)
+        },
+      ),
+    );
+
+    // Handle hotkey settings updates
+    cleanups.push(
+      bridge.onMessage(
+        "hotkey_settings_updated",
+        (payload: {
+          enabled: boolean;
+          bindings: Array<{ action: string; modifiers: string; key: string }>;
+        }) => {
+          if (config.hotkeySettings) {
+            config.hotkeySettings.enabled = payload.enabled;
+            config.hotkeySettings.bindings = payload.bindings ?? [];
+          }
+        },
+      ),
+    );
+
+    // Handle hotkey registration errors
+    cleanups.push(
+      bridge.onMessage(
+        "hotkey_error",
+        (payload: { action: string; keyCombo: string; message: string }) => {
+          console.warn(
+            `[Hotkey] Registration failed: ${payload.keyCombo} → ${payload.action}: ${payload.message}`,
+          );
+        },
+      ),
+    );
   });
 
   onUnmounted(() => {

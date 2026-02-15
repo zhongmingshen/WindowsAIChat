@@ -61,6 +61,9 @@ if errorlevel 1 goto :fail
 call :check_command dotnet ".NET SDK"
 if errorlevel 1 goto :fail
 
+call :ensure_download_proxy
+if errorlevel 1 goto :fail
+
 echo [INFO] 依赖检查通过。
 echo.
 
@@ -89,6 +92,9 @@ call :build_node_project "src\mcp-browser" "MCP 浏览器自动化服务"
 if errorlevel 1 goto :fail
 
 call :build_node_project "src\mcp-system-tools" "MCP 系统工具服务"
+if errorlevel 1 goto :fail
+
+call :build_node_project "src\mcp-diagnostics" "MCP 故障诊断服务"
 if errorlevel 1 goto :fail
 
 call :build_node_project "src\AIChat.ChatUI" "前端 ChatUI"
@@ -219,10 +225,19 @@ if errorlevel 1 exit /b 1
 call :copy_mcp_service "dev-tools" "src\mcp-dev-tools\dist\index.mjs" "开发工具：运行代码片段、Git版本控制、环境变量管理、API接口测试"
 if errorlevel 1 exit /b 1
 
-call :copy_mcp_service "browser" "src\mcp-browser\dist\index.mjs" "浏览器自动化：打开网页、导航、点击、输入、截图、提取内容（基于Playwright）"
+call :copy_mcp_service "browser" "src\mcp-browser\dist\index.mjs" "浏览器自动化：打开网页、导航、点击、输入、截图、提取内容（基于Playwright）" "PLAYWRIGHT_BROWSERS_PATH=mcp/browser/ms-playwright"
+if errorlevel 1 exit /b 1
+
+call :copy_mcp_node_modules "browser" "src\mcp-browser\node_modules"
+if errorlevel 1 exit /b 1
+
+call :copy_mcp_browser_binaries
 if errorlevel 1 exit /b 1
 
 call :copy_mcp_service "system-tools" "src\mcp-system-tools\dist\index.mjs" "系统工具：定时任务管理、系统音量控制、文字转语音、媒体播放控制"
+if errorlevel 1 exit /b 1
+
+call :copy_mcp_service "diagnostics" "src\mcp-diagnostics\dist\index.mjs" "故障诊断：引导式Windows故障排查、诊断决策树、事件日志查询"
 if errorlevel 1 exit /b 1
 
 echo [STEP] 复制前端构建产物到 EXE 同级 ui 目录
@@ -233,6 +248,144 @@ if errorlevel 1 (
 )
 
 echo [OK] 运行时资源准备完成
+echo.
+exit /b 0
+
+:copy_mcp_node_modules
+set "SVC_NAME=%~1"
+set "SRC_NODE_MODULES=%ROOT%\%~2"
+set "DST_NODE_MODULES=%MCP_OUT%\%SVC_NAME%\node_modules"
+
+if not exist "%SRC_NODE_MODULES%" (
+    echo [ERROR] MCP 依赖目录不存在: %SRC_NODE_MODULES%
+    echo [HINT] 请先执行对应项目的 npm install
+    exit /b 1
+)
+
+if exist "%DST_NODE_MODULES%" rmdir /S /Q "%DST_NODE_MODULES%"
+
+echo [STEP] 复制 %SVC_NAME% 运行时依赖 (node_modules)
+xcopy /E /I /Y "%SRC_NODE_MODULES%\*" "%DST_NODE_MODULES%\" >nul
+if errorlevel 1 (
+    echo [ERROR] 复制 %SVC_NAME% node_modules 失败
+    exit /b 1
+)
+
+echo [OK] %SVC_NAME% 运行时依赖已复制
+echo.
+exit /b 0
+
+:ensure_download_proxy
+set "NPM_PROXY="
+set "NPM_HTTPS_PROXY="
+
+if not defined HTTPS_PROXY (
+    if defined HTTP_PROXY set "HTTPS_PROXY=%HTTP_PROXY%"
+)
+
+if not defined HTTP_PROXY (
+    if defined HTTPS_PROXY set "HTTP_PROXY=%HTTPS_PROXY%"
+)
+
+if not defined HTTPS_PROXY (
+    if defined ALL_PROXY set "HTTPS_PROXY=%ALL_PROXY%"
+)
+
+if not defined HTTP_PROXY (
+    if defined ALL_PROXY set "HTTP_PROXY=%ALL_PROXY%"
+)
+
+if not defined HTTPS_PROXY (
+    for /f "usebackq delims=" %%P in (`npm config get https-proxy 2^>nul`) do set "NPM_HTTPS_PROXY=%%P"
+    if /I "!NPM_HTTPS_PROXY!"=="null" set "NPM_HTTPS_PROXY="
+    if defined NPM_HTTPS_PROXY set "HTTPS_PROXY=!NPM_HTTPS_PROXY!"
+)
+
+if not defined HTTP_PROXY (
+    for /f "usebackq delims=" %%P in (`npm config get proxy 2^>nul`) do set "NPM_PROXY=%%P"
+    if /I "!NPM_PROXY!"=="null" set "NPM_PROXY="
+    if defined NPM_PROXY set "HTTP_PROXY=!NPM_PROXY!"
+)
+
+if not defined HTTP_PROXY (
+    if defined HTTPS_PROXY set "HTTP_PROXY=%HTTPS_PROXY%"
+)
+
+if not defined HTTPS_PROXY (
+    if defined HTTP_PROXY set "HTTPS_PROXY=%HTTP_PROXY%"
+)
+
+if not defined HTTPS_PROXY (
+    for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; $e=(Get-ItemProperty -Path $k -Name ProxyEnable -ErrorAction SilentlyContinue).ProxyEnable; if($e -eq 1){$s=(Get-ItemProperty -Path $k -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer; if($s){ if($s -match 'https=([^;]+)'){ $p=$matches[1] } elseif($s -match 'http=([^;]+)'){ $p=$matches[1] } else { $p=$s }; if($p -notmatch '^[a-zA-Z]+://'){ $p='http://' + $p }; Write-Output $p }}" 2^>nul`) do set "HTTPS_PROXY=%%P"
+)
+
+if not defined HTTP_PROXY (
+    if defined HTTPS_PROXY set "HTTP_PROXY=%HTTPS_PROXY%"
+)
+
+if defined HTTP_PROXY set "http_proxy=%HTTP_PROXY%"
+if defined HTTPS_PROXY set "https_proxy=%HTTPS_PROXY%"
+
+if defined HTTPS_PROXY (
+    echo [INFO] 已启用下载代理 HTTPS_PROXY=%HTTPS_PROXY%
+) else (
+    echo [WARN] 未检测到下载代理，Playwright 下载可能失败（可设置 HTTP_PROXY/HTTPS_PROXY）。
+)
+
+exit /b 0
+
+:copy_mcp_browser_binaries
+set "BROWSER_SRC=%ROOT%\src\mcp-browser"
+set "PW_SRC=%BROWSER_SRC%\.pw-browsers"
+set "PW_DST=%MCP_OUT%\browser\ms-playwright"
+set "PW_READY=0"
+
+if not exist "%BROWSER_SRC%\package.json" (
+    echo [ERROR] 未找到 mcp-browser package.json: %BROWSER_SRC%
+    exit /b 1
+)
+
+echo [STEP] 准备 browser MCP Chromium 运行时
+pushd "%BROWSER_SRC%"
+if errorlevel 1 (
+    echo [ERROR] 无法进入目录: %BROWSER_SRC%
+    exit /b 1
+)
+
+set "PLAYWRIGHT_BROWSERS_PATH=%PW_SRC%"
+if exist "%PW_SRC%\chromium-*" (
+    set "PW_READY=1"
+    echo [INFO] 已检测到本地 Playwright Chromium 缓存，跳过下载。
+) else (
+    echo [CMD] npx playwright install chromium
+    call npx playwright install chromium
+    if errorlevel 1 (
+        echo [WARN] Playwright Chromium 下载失败，尝试使用已有缓存继续。
+    )
+)
+popd
+
+if exist "%PW_SRC%\chromium-*" set "PW_READY=1"
+
+if "%PW_READY%"=="0" (
+    echo [WARN] Playwright Chromium 不可用（下载失败且本地无缓存）。
+    echo [WARN] browser MCP 可能不可用，但不影响主程序与其他 MCP 启动。
+    echo [HINT] 可稍后重试，或手动执行：cd src\mcp-browser ^&^& npx playwright install chromium
+    echo.
+    exit /b 0
+)
+
+if exist "%PW_DST%" rmdir /S /Q "%PW_DST%"
+mkdir "%PW_DST%" >nul 2>&1
+
+echo [STEP] 复制 browser Chromium 运行时到 EXE 目录
+xcopy /E /I /Y "%PW_SRC%\*" "%PW_DST%\" >nul
+if errorlevel 1 (
+    echo [ERROR] 复制 Playwright 浏览器运行时失败
+    exit /b 1
+)
+
+echo [OK] browser Chromium 运行时已复制
 echo.
 exit /b 0
 

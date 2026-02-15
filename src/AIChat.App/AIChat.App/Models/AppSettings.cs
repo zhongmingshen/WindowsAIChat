@@ -13,6 +13,12 @@ public class AppSettings
 
     [JsonPropertyName("searxng")]
     public SearxngSettings Searxng { get; set; } = new();
+
+    [JsonPropertyName("hotkeys")]
+    public HotkeySettings Hotkeys { get; set; } = new();
+
+    [JsonPropertyName("privacy")]
+    public PrivacySettings Privacy { get; set; } = new();
 }
 
 public class AISettings
@@ -104,4 +110,56 @@ public class SearxngSettings
 
     [JsonPropertyName("autoStartDocker")]
     public bool AutoStartDocker { get; set; } = true;
+}
+
+// ─── Hotkey Settings ─────────────────────────────────────
+
+public class HotkeySettings
+{
+    [JsonPropertyName("bindings")]
+    public List<HotkeyBinding> Bindings { get; set; } = new()
+    {
+        new() { Action = "activate", Modifiers = "Ctrl+Shift", Key = "Space" },
+        new() { Action = "translate", Modifiers = "Ctrl+Shift", Key = "T" },
+        new() { Action = "explain", Modifiers = "Ctrl+Shift", Key = "X" },
+        new() { Action = "screenshot", Modifiers = "Ctrl+Shift", Key = "S" },
+    };
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+}
+
+public class HotkeyBinding
+{
+    [JsonPropertyName("action")]
+    public string Action { get; set; } = "";
+
+    [JsonPropertyName("modifiers")]
+    public string Modifiers { get; set; } = "";
+
+    [JsonPropertyName("key")]
+    public string Key { get; set; } = "";
+}
+
+// ─── Privacy Mode Settings (TASK-0303) ────────────
+
+public class PrivacySettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = false;
+
+    [JsonPropertyName("requirePasswordToDisable")]
+    public bool RequirePasswordToDisable { get; set; } = false;
+
+    [JsonPropertyName("passwordHash")]
+    public string? PasswordHash { get; set; } = null;
+
+    [JsonPropertyName("alwaysConfirmTools")]
+    public List<string> AlwaysConfirmTools { get; set; } = new()
+    {
+        "screenshot", "clipboard_read", "clipboard_write",
+        "file_read", "file_write", "file_delete",
+        "ocr_extract", "vision_analyze", "ui_inspect",
+        "browser_screenshot", "browser_extract"
+    };
 }

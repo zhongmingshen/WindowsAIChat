@@ -1,0 +1,64 @@
+{
+  "category": "audio",
+  "name": "音频输出问题",
+  "description": "诊断电脑没有声音、音质异常或音频设备不可用",
+  "common_symptoms": [
+    "没声音了",
+    "声音突然没了",
+    "耳机没声音",
+    "扬声器不响",
+    "音量调不了",
+    "声音断断续续"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是所有应用都没声音还是特定应用？",
+        "是用扬声器还是耳机？",
+        "是突然没声音还是一直没有？",
+        "系统托盘音量图标有没有显示异常(红叉)？"
+      ],
+      "purpose": "区分是系统级问题还是应用级问题"
+    },
+    {
+      "step": 2,
+      "title": "检查音频服务状态",
+      "check_command": "Get-Service Audiosrv, AudioEndpointBuilder | Select-Object Name, DisplayName, Status, StartType | ConvertTo-Json",
+      "expected": "两个服务的 Status 都应为 Running",
+      "fix_if_abnormal": {
+        "command": "Start-Service AudioEndpointBuilder; Start-Service Audiosrv; Set-Service Audiosrv -StartupType Automatic; Set-Service AudioEndpointBuilder -StartupType Automatic",
+        "requireAdmin": true,
+        "description": "启动 Windows Audio 服务"
+      }
+    },
+    {
+      "step": 3,
+      "title": "检查音频设备",
+      "check_command": "Get-CimInstance Win32_SoundDevice | Select-Object Name, Status, Manufacturer | ConvertTo-Json",
+      "expected": "Status 应为 OK"
+    },
+    {
+      "step": 4,
+      "title": "检查音频端点(输出设备)",
+      "check_command": "Get-PnpDevice -Class AudioEndpoint | Where-Object { $_.Status -ne 'Unknown' } | Select-Object Status, FriendlyName | ConvertTo-Json",
+      "expected": "应有可用的音频输出设备",
+      "user_action": "确认正确的输出设备被选为默认: 右键系统托盘音量图标→声音设置→选择输出设备"
+    },
+    {
+      "step": 5,
+      "title": "查看音频相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='AudioSrv', level='Error', hours=24)",
+      "purpose": "获取音频服务错误日志"
+    }
+  ],
+  "common_fixes": [
+    "检查音量：确认系统音量不为0且未静音，同时检查应用内音量",
+    "切换输出设备：右键托盘音量图标→声音设置→选择正确的输出设备",
+    "重启音频服务：Restart-Service Audiosrv (需管理员)",
+    "运行音频疑难解答：设置→系统→声音→疑难解答",
+    "更新声卡驱动：设备管理器→声音视频和游戏控制器→右键更新驱动",
+    "检查耳机连接：确认耳机/音箱物理连接正常，尝试换个接口"
+  ]
+}

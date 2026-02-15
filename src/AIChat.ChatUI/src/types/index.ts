@@ -56,6 +56,8 @@ export interface AppConfig {
   startMinimized?: boolean;
   searxngUrl?: string;
   searxngAutoStartDocker?: boolean;
+  hotkeySettings?: HotkeySettings;
+  privacyMode?: Partial<PrivacyModeStatus>;
   settingsJson?: string;
   mcpServersJson?: string;
 }
@@ -82,4 +84,103 @@ export interface ToolConfirmRequest {
   name: string;
   args: string;
   riskLevel: "destructive" | "system" | "safe";
+  impactPreview?: {
+    description?: string;
+    items?: Array<{
+      name?: string;
+      path?: string;
+      size?: string;
+      modified?: string;
+    }>;
+  };
+}
+
+// ─── Hotkey Types ─────────────────────────────────
+
+export interface HotkeyBinding {
+  action: string;
+  modifiers: string;
+  key: string;
+}
+
+export interface HotkeySettings {
+  enabled: boolean;
+  bindings: HotkeyBinding[];
+}
+
+export interface HotkeyTriggeredPayload {
+  action: "activate" | "translate" | "explain" | "screenshot";
+  selectedText?: string | null;
+  screenshot?: string | null;
+}
+
+// ─── Clipboard Types (TASK-0103) ──────────────────
+
+export interface ClipboardEntry {
+  id: number;
+  content: string;
+  contentType: "text" | "image" | "file" | "html";
+  preview: string | null;
+  byteSize: number;
+  pinned: boolean;
+  sourceApp: string | null;
+  createdAt: string;
+}
+
+// ─── Operation Log Types (TASK-0103) ──────────────
+
+export interface OperationLog {
+  id: number;
+  toolName: string;
+  mcpServer: string;
+  parameters: string | null;
+  resultSummary: string | null;
+  riskLevel: "safe" | "system" | "destructive";
+  status: "success" | "failed" | "rejected" | "timeout";
+  durationMs: number | null;
+  conversationId: string | null;
+  createdAt: string;
+}
+
+export interface LogStats {
+  todayCount: number;
+  weekCount: number;
+  riskDistribution: {
+    safe: number;
+    system: number;
+    destructive: number;
+  };
+}
+
+// ─── User Preference Types (TASK-0103) ────────────
+
+export interface UserPreference {
+  id: number;
+  key: string;
+  value: string;
+  source: "learned" | "explicit";
+  confidence: number;
+  usageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ─── Background Task Types (TASK-0103) ────────────
+
+export interface BackgroundTask {
+  id: string;
+  description: string;
+  status: "pending" | "running" | "completed" | "failed";
+  progress: number; // 0-100
+  startedAt: string | null;
+  completedAt: string | null;
+  result: string | null;
+}
+
+// ─── Privacy Mode Types (TASK-0303) ────────────
+
+export interface PrivacyModeStatus {
+  enabled: boolean;
+  requirePassword: boolean;
+  alwaysConfirmTools: string[];
 }

@@ -26,5 +26,23 @@
   "searxng": {
     "url": "http://localhost:8888",
     "autoStartDocker": true
+  },
+  "privacy": {
+    "enabled": false,
+    "requirePasswordToDisable": false,
+    "passwordHash": null,
+    "alwaysConfirmTools": [
+      "screenshot",
+      "clipboard_read",
+      "clipboard_write",
+      "file_read",
+      "file_write",
+      "file_delete",
+      "ocr_extract",
+      "vision_analyze",
+      "ui_inspect",
+      "browser_screenshot",
+      "browser_extract"
+    ]
   }
 }

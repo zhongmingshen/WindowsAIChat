@@ -1,0 +1,22 @@
+{
+  "name": "mcp-diagnostics",
+  "version": "1.0.0",
+  "description": "MCP server for Windows diagnostics: fault diagnosis trees, guided troubleshooting, EventLog queries",
+  "type": "module",
+  "main": "dist/index.mjs",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node18 --outfile=dist/index.mjs --loader:.json=json",
+    "start": "node dist/index.mjs",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.57",
+    "esbuild": "^0.25.10",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}

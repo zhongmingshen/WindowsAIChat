@@ -1,0 +1,66 @@
+{
+  "category": "bluetooth",
+  "name": "蓝牙设备连接问题",
+  "description": "诊断蓝牙设备无法连接、配对失败或频繁断连",
+  "common_symptoms": [
+    "蓝牙鼠标连不上",
+    "蓝牙耳机配对失败",
+    "蓝牙设备频繁断连",
+    "找不到蓝牙设备",
+    "蓝牙图标消失"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是新设备还是之前用过的设备？",
+        "是突然连不上还是一直连不上？",
+        "其他蓝牙设备能用吗？"
+      ],
+      "purpose": "区分是设备问题还是系统问题"
+    },
+    {
+      "step": 2,
+      "title": "检查蓝牙服务状态",
+      "check_command": "Get-Service bthserv | Select-Object Status, StartType, DisplayName | ConvertTo-Json",
+      "expected": "Status 应为 Running",
+      "fix_if_abnormal": {
+        "command": "Start-Service bthserv; Set-Service bthserv -StartupType Automatic",
+        "requireAdmin": true,
+        "description": "启动蓝牙支持服务并设为自动启动"
+      }
+    },
+    {
+      "step": 3,
+      "title": "检查蓝牙适配器硬件",
+      "check_command": "Get-PnpDevice -Class Bluetooth | Select-Object Status, FriendlyName, InstanceId | ConvertTo-Json",
+      "expected": "至少有一个蓝牙 Radio/Adapter 设备，Status 为 OK",
+      "fix_if_abnormal": {
+        "command": "Get-PnpDevice -Class Bluetooth | Where-Object { $_.FriendlyName -match 'Radio|Adapter' } | ForEach-Object { Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false; Start-Sleep 3; Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false }",
+        "requireAdmin": true,
+        "description": "重置蓝牙适配器（禁用后重新启用）"
+      }
+    },
+    {
+      "step": 4,
+      "title": "列出已配对设备",
+      "check_command": "Get-PnpDevice -Class Bluetooth,BluetoothLE | Where-Object { $_.FriendlyName -notmatch 'Radio|Adapter|Microsoft|Enumerator' } | Select-Object Status, FriendlyName | ConvertTo-Json",
+      "expected": "检查目标设备是否在列表中",
+      "user_action": "如果设备不在列表中，需要重新配对(系统设置→蓝牙→添加设备)"
+    },
+    {
+      "step": 5,
+      "title": "查看蓝牙相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='BTHUSB', level='Error', hours=24)",
+      "purpose": "获取蓝牙驱动层面的错误信息辅助诊断"
+    }
+  ],
+  "common_fixes": [
+    "重新配对设备：蓝牙设置中先移除设备，再重新搜索配对",
+    "重启蓝牙服务：Restart-Service bthserv (需管理员)",
+    "更新蓝牙驱动：设备管理器→蓝牙→右键更新驱动",
+    "检查电池：无线设备低电量会导致连接不稳定",
+    "移除干扰：USB 3.0 设备可能干扰蓝牙信号，尝试更换 USB 口"
+  ]
+}

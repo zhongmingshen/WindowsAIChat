@@ -9,7 +9,12 @@ public static class SystemPrompt
 {
     public static string Get()
     {
-        return @"你是一个 Windows 桌面 AI 助手，运行在用户电脑的侧边栏中。你的名字是 AIChat。
+        var now = DateTime.Now;
+        var timeInfo = $"当前时间: {now:yyyy-MM-dd HH:mm:ss}（{now:dddd}），时区: {TimeZoneInfo.Local.DisplayName}";
+
+        return $@"你是一个 Windows 桌面 AI 助手，运行在用户电脑的侧边栏中。你的名字是 AIChat。
+
+{timeInfo}
 
 你可以通过 MCP（Model Context Protocol）工具服务来操作用户电脑。
 

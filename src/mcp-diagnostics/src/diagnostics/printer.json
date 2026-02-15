@@ -1,0 +1,68 @@
+{
+  "category": "printer",
+  "name": "打印机故障",
+  "description": "诊断打印机无法打印、显示脱机或打印队列卡住",
+  "common_symptoms": [
+    "打印机不工作",
+    "打印机脱机",
+    "无法打印",
+    "打印队列卡住",
+    "打印出来空白",
+    "找不到打印机"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是USB连接还是网络打印机？",
+        "之前能正常打印吗？",
+        "打印机面板有显示错误吗(卡纸/缺墨等)？",
+        "是所有应用都打不了还是特定应用？"
+      ],
+      "purpose": "区分硬件问题、驱动问题还是系统问题"
+    },
+    {
+      "step": 2,
+      "title": "检查 Print Spooler 服务",
+      "check_command": "Get-Service Spooler | Select-Object Status, StartType, DisplayName | ConvertTo-Json",
+      "expected": "Status 应为 Running",
+      "fix_if_abnormal": {
+        "command": "Start-Service Spooler; Set-Service Spooler -StartupType Automatic",
+        "requireAdmin": true,
+        "description": "启动 Print Spooler 服务"
+      }
+    },
+    {
+      "step": 3,
+      "title": "列出已安装打印机",
+      "check_command": "Get-Printer | Select-Object Name, PrinterStatus, PortName, DriverName, Shared | ConvertTo-Json",
+      "expected": "目标打印机应在列表中且 PrinterStatus 为 Normal"
+    },
+    {
+      "step": 4,
+      "title": "检查打印队列",
+      "check_command": "Get-PrintJob -PrinterName * -ErrorAction SilentlyContinue | Select-Object PrinterName, DocumentName, JobStatus, Size, SubmittedTime | ConvertTo-Json",
+      "expected": "不应有 Error 或 Blocked 状态的任务",
+      "fix_if_abnormal": {
+        "command": "Stop-Service Spooler -Force; Remove-Item $env:SystemRoot\\System32\\spool\\PRINTERS\\* -Force -ErrorAction SilentlyContinue; Start-Service Spooler",
+        "requireAdmin": true,
+        "description": "清空打印队列(停止Spooler→删除队列文件→重启Spooler)"
+      }
+    },
+    {
+      "step": 5,
+      "title": "查看打印机相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='Print', level='Error', hours=48)",
+      "purpose": "获取打印子系统的错误信息"
+    }
+  ],
+  "common_fixes": [
+    "重启 Print Spooler：Restart-Service Spooler (需管理员)",
+    "清空打印队列：停止Spooler→删除 C:\\Windows\\System32\\spool\\PRINTERS\\ 下的文件→启动Spooler",
+    "设为默认打印机：设置→蓝牙和设备→打印机和扫描仪→选择打印机→设为默认",
+    "重新安装打印机：先移除再重新添加打印机",
+    "更新打印机驱动：去打印机官网下载最新驱动",
+    "检查物理连接：USB线/网线是否松动，网络打印机是否在同一局域网"
+  ]
+}

@@ -262,6 +262,16 @@ public class McpManagerService : IDisposable
     /// </summary>
     public bool IsServerActivated(string serverName) => _activatedServers.Contains(serverName);
 
+    /// <summary>
+    /// 获取工具所属的 MCP 服务名称（用于审计日志）
+    /// </summary>
+    public string? GetServerNameForTool(string toolName)
+    {
+        return _activatedServers
+            .FirstOrDefault(name => _serverTools.GetValueOrDefault(name, new List<McpToolDefinition>())
+                .Any(t => t.Name == toolName));
+    }
+
     // ─── 统一请求代理 ───────────────────────────────────────
 
     /// <summary>

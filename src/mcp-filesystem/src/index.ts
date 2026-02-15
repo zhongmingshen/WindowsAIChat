@@ -1153,6 +1153,451 @@ async function collectDirectoryFiles(
   return result;
 }
 
+// ─── smart_file_search helpers ─────────────────────────────
+
+interface SearchParams {
+  keywords: string[];
+  extensions: string[];
+  dateRange: { from?: Date; to?: Date } | null;
+  sizeRange: { min?: number; max?: number } | null;
+  namePattern: string | null;
+}
+
+interface SearchResult {
+  name: string;
+  path: string;
+  size: number;
+  modified: string;
+  summary?: string;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+// ── Everything HTTP search ──
+async function searchWithEverything(
+  params: SearchParams,
+  maxResults: number,
+  scope?: string,
+): Promise<SearchResult[]> {
+  const parts: string[] = [];
+
+  if (params.extensions.length > 0) {
+    parts.push(
+      `ext:${params.extensions.map((e) => e.replace(/^\./, "")).join(";")}`,
+    );
+  }
+
+  if (params.dateRange?.from) {
+    const from = params.dateRange.from;
+    const fmtDate = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, "0")}-${String(from.getDate()).padStart(2, "0")}`;
+    parts.push(`dm:>=${fmtDate}`);
+  }
+
+  if (params.dateRange?.to) {
+    const to = params.dateRange.to;
+    const fmtDate = `${to.getFullYear()}-${String(to.getMonth() + 1).padStart(2, "0")}-${String(to.getDate()).padStart(2, "0")}`;
+    parts.push(`dm:<=${fmtDate}`);
+  }
+
+  if (params.sizeRange?.min) {
+    parts.push(`size:>=${params.sizeRange.min}`);
+  }
+
+  if (params.sizeRange?.max) {
+    parts.push(`size:<=${params.sizeRange.max}`);
+  }
+
+  if (params.namePattern) {
+    parts.push(params.namePattern);
+  }
+
+  if (params.keywords.length > 0) {
+    parts.push(params.keywords.join(" "));
+  }
+
+  if (scope) {
+    parts.unshift(`"${scope}"`);
+  }
+
+  const query = parts.join(" ");
+  log("INFO", `Everything query: ${query}`);
+
+  const url = `http://localhost:8080/?search=${encodeURIComponent(query)}&json=1&count=${maxResults}&path_column=1&size_column=1&date_modified_column=1`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeout);
+
+    if (!resp.ok) {
+      throw new Error(`Everything HTTP ${resp.status}`);
+    }
+
+    const data = (await resp.json()) as {
+      results?: Array<{
+        name: string;
+        path: string;
+        size?: number;
+        date_modified?: number;
+      }>;
+    };
+
+    if (!data.results) return [];
+
+    return data.results.map((r) => ({
+      name: r.name,
+      path: path.join(r.path, r.name),
+      size: r.size ?? 0,
+      modified: r.date_modified
+        ? new Date(r.date_modified * 1000).toISOString()
+        : "unknown",
+    }));
+  } catch {
+    throw new Error("Everything_not_available");
+  }
+}
+
+// ── Glob fallback search ──
+async function searchWithGlob(
+  params: SearchParams,
+  scope: string,
+  maxResults: number,
+): Promise<SearchResult[]> {
+  const extPatterns =
+    params.extensions.length > 0
+      ? params.extensions.map((e) => `**/*${e.startsWith(".") ? e : "." + e}`)
+      : ["**/*"];
+
+  const allFiles: SearchResult[] = [];
+  const SEARCH_TIMEOUT_MS = 30000;
+  const startTime = Date.now();
+
+  for (const pattern of extPatterns) {
+    if (Date.now() - startTime > SEARCH_TIMEOUT_MS) {
+      log("WARN", "Glob search timed out after 30s");
+      break;
+    }
+
+    try {
+      const matches = await glob(pattern, {
+        cwd: scope,
+        nodir: true,
+        absolute: true,
+        maxDepth: 15,
+        ignore: [
+          "**/node_modules/**",
+          "**/.git/**",
+          "**/dist/**",
+          "**/bin/**",
+          "**/obj/**",
+          "**/$Recycle.Bin/**",
+          "**/System Volume Information/**",
+          "**/Windows/**",
+          "**/Program Files/**",
+          "**/Program Files (x86)/**",
+          "**/AppData/Local/Temp/**",
+        ],
+      });
+
+      for (const filePath of matches) {
+        if (allFiles.length >= maxResults * 3) break;
+        try {
+          const stat = await fs.stat(filePath);
+          allFiles.push({
+            name: path.basename(filePath),
+            path: filePath,
+            size: stat.size,
+            modified: stat.mtime.toISOString(),
+          });
+        } catch {
+          // skip inaccessible files
+        }
+      }
+    } catch (err: any) {
+      log("WARN", `Glob pattern ${pattern} failed: ${err?.message}`);
+    }
+  }
+
+  // ── Apply filters ──
+  let filtered = allFiles;
+
+  if (params.dateRange) {
+    filtered = filtered.filter((f) => {
+      const mod = new Date(f.modified);
+      if (params.dateRange!.from && mod < params.dateRange!.from) return false;
+      if (params.dateRange!.to && mod > params.dateRange!.to) return false;
+      return true;
+    });
+  }
+
+  if (params.sizeRange) {
+    filtered = filtered.filter((f) => {
+      if (params.sizeRange!.min && f.size < params.sizeRange!.min) return false;
+      if (params.sizeRange!.max && f.size > params.sizeRange!.max) return false;
+      return true;
+    });
+  }
+
+  if (params.namePattern) {
+    const pat = params.namePattern.toLowerCase();
+    filtered = filtered.filter((f) => f.name.toLowerCase().includes(pat));
+  }
+
+  if (params.keywords.length > 0) {
+    filtered = filtered.filter((f) => {
+      const haystack = (f.name + " " + f.path).toLowerCase();
+      return params.keywords.some((kw) => haystack.includes(kw.toLowerCase()));
+    });
+  }
+
+  filtered.sort(
+    (a, b) => new Date(b.modified).getTime() - new Date(a.modified).getTime(),
+  );
+
+  return filtered.slice(0, maxResults);
+}
+
+// ── File summary ──
+async function getFileSummary(filePath: string): Promise<string> {
+  try {
+    const stat = await fs.stat(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const sizeStr = formatFileSize(stat.size);
+    const modStr = stat.mtime.toLocaleDateString("zh-CN");
+
+    switch (ext) {
+      case ".txt":
+      case ".md":
+      case ".log":
+      case ".csv":
+      case ".json":
+      case ".xml":
+      case ".html":
+      case ".htm":
+      case ".js":
+      case ".ts":
+      case ".py":
+      case ".cs":
+      case ".java":
+      case ".cpp":
+      case ".c":
+      case ".go":
+      case ".vue":
+      case ".jsx":
+      case ".tsx":
+      case ".yaml":
+      case ".yml":
+      case ".ini":
+      case ".cfg":
+      case ".toml": {
+        try {
+          const buf = Buffer.alloc(512);
+          const fh = await fs.open(filePath, "r");
+          const { bytesRead } = await fh.read(buf, 0, 512, 0);
+          await fh.close();
+          const preview = buf.subarray(0, bytesRead).toString("utf-8");
+          const lines = preview.split(/\r?\n/).slice(0, 8).join("\n");
+          return `[${ext} 文件] 大小: ${sizeStr}，修改于: ${modStr}\n--- 前几行预览 ---\n${lines}`;
+        } catch {
+          return `[${ext} 文件] 大小: ${sizeStr}，修改于: ${modStr}`;
+        }
+      }
+
+      case ".pdf":
+      case ".docx":
+      case ".doc":
+      case ".xlsx":
+      case ".xls":
+      case ".pptx":
+      case ".ppt":
+        return `[${ext} 文件] 大小: ${sizeStr}，修改于: ${modStr}（可调用 office-automation 工具进一步提取内容）`;
+
+      case ".jpg":
+      case ".jpeg":
+      case ".png":
+      case ".gif":
+      case ".bmp":
+      case ".webp":
+      case ".svg":
+        return `[图片 ${ext}] 大小: ${sizeStr}，修改于: ${modStr}`;
+
+      case ".mp4":
+      case ".avi":
+      case ".mkv":
+      case ".mov":
+        return `[视频 ${ext}] 大小: ${sizeStr}，修改于: ${modStr}`;
+
+      case ".mp3":
+      case ".wav":
+      case ".flac":
+      case ".aac":
+        return `[音频 ${ext}] 大小: ${sizeStr}，修改于: ${modStr}`;
+
+      case ".zip":
+      case ".rar":
+      case ".7z":
+      case ".tar":
+      case ".gz":
+        return `[压缩包 ${ext}] 大小: ${sizeStr}，修改于: ${modStr}`;
+
+      default:
+        return `[${ext || "无扩展名"} 文件] 大小: ${sizeStr}，修改于: ${modStr}`;
+    }
+  } catch (err: any) {
+    return `[无法读取文件信息: ${err?.message || "unknown error"}]`;
+  }
+}
+
+// ─── smart_file_search ─────────────────────────────────────
+server.tool(
+  "smart_file_search",
+  "结构化文件搜索 — AI 将用户的自然语言需求拆解为结构化条件后调用此工具。支持按关键字、扩展名、日期范围、大小范围搜索文件。优先使用 Everything（毫秒级），未安装时自动退化为 glob 递归搜索。",
+  {
+    keywords: z
+      .array(z.string())
+      .optional()
+      .default([])
+      .describe("在文件名/路径中匹配的关键字列表，如 ['项目总结', '财务']"),
+    extensions: z
+      .array(z.string())
+      .optional()
+      .default([])
+      .describe("要搜索的文件扩展名列表，如 ['.pdf', '.xlsx', '.docx']"),
+    dateFrom: z
+      .string()
+      .optional()
+      .describe("修改时间起始（ISO 8601 格式），如 '2026-02-08T00:00:00.000Z'"),
+    dateTo: z
+      .string()
+      .optional()
+      .describe("修改时间截止（ISO 8601 格式），如 '2026-02-15T23:59:59.999Z'"),
+    minSize: z
+      .number()
+      .optional()
+      .describe("最小文件大小（字节），如 1048576 表示 1MB"),
+    maxSize: z.number().optional().describe("最大文件大小（字节）"),
+    namePattern: z
+      .string()
+      .optional()
+      .describe("文件名需包含的子串，如 '报告'"),
+    scope: z
+      .string()
+      .optional()
+      .describe(
+        "搜索范围路径（绝对路径），不指定则全盘搜索（glob 模式默认 C:\\）",
+      ),
+    maxResults: z.number().optional().default(20).describe("最大返回结果数"),
+    withSummary: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("是否附带文件内容摘要（前 5 个结果）"),
+  },
+  async ({
+    keywords,
+    extensions,
+    dateFrom,
+    dateTo,
+    minSize,
+    maxSize,
+    namePattern,
+    scope,
+    maxResults,
+    withSummary,
+  }) => {
+    log(
+      "INFO",
+      `smart_file_search start keywords=${JSON.stringify(keywords)} extensions=${JSON.stringify(extensions)} dateFrom=${dateFrom} dateTo=${dateTo} namePattern=${namePattern} scope=${scope || "全盘"} maxResults=${maxResults}`,
+    );
+    try {
+      // Build structured SearchParams directly from AI-provided fields
+      const params: SearchParams = {
+        keywords: keywords ?? [],
+        extensions: (extensions ?? []).map((e) =>
+          e.startsWith(".") ? e : `.${e}`,
+        ),
+        dateRange:
+          dateFrom || dateTo
+            ? {
+                from: dateFrom ? new Date(dateFrom) : undefined,
+                to: dateTo ? new Date(dateTo) : undefined,
+              }
+            : null,
+        sizeRange:
+          minSize !== undefined || maxSize !== undefined
+            ? { min: minSize, max: maxSize }
+            : null,
+        namePattern: namePattern ?? null,
+      };
+
+      let results: SearchResult[] = [];
+      let searchEngine = "unknown";
+
+      // Try Everything first, fallback to glob
+      try {
+        results = await searchWithEverything(params, maxResults, scope);
+        searchEngine = "Everything";
+        log("INFO", `Everything returned ${results.length} results`);
+      } catch {
+        log("INFO", "Everything not available, falling back to glob search");
+        const searchScope = scope || "C:\\";
+        results = await searchWithGlob(params, searchScope, maxResults);
+        searchEngine = "glob";
+        log("INFO", `Glob returned ${results.length} results`);
+      }
+
+      // Optionally add file summaries (max 5)
+      if (withSummary) {
+        const summaryCount = Math.min(results.length, 5);
+        for (let i = 0; i < summaryCount; i++) {
+          results[i].summary = await getFileSummary(results[i].path);
+        }
+      }
+
+      const output = {
+        searchEngine,
+        totalResults: results.length,
+        results: results.map((r) => ({
+          name: r.name,
+          path: r.path,
+          size: formatFileSize(r.size),
+          sizeBytes: r.size,
+          modified: r.modified,
+          ...(r.summary ? { summary: r.summary } : {}),
+        })),
+      };
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(output, null, 2),
+          },
+        ],
+      };
+    } catch (err: any) {
+      log("ERROR", `smart_file_search failed: ${err?.message || err}`);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `搜索失败: ${err?.message || String(err)}`,
+          },
+        ],
+        isError: true,
+      };
+    }
+  },
+);
+
 // ─── Start server ──────────────────────────────────────────
 async function main() {
   const transport = new StdioServerTransport();

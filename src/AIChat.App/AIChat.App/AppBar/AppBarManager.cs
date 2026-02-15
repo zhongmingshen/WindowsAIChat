@@ -89,6 +89,7 @@ public class AppBarManager : IDisposable
     private int _appBarWidth;
     private int _targetMonitorIndex = -1; // -1 = primary
     private HwndSource? _hwndSource;
+    private bool _isSettingPosition;
 
     public bool IsRegistered => _isRegistered;
 
@@ -167,46 +168,57 @@ public class AppBarManager : IDisposable
 
     private void SetAppBarPosition()
     {
-        var abd = NewAppBarData();
-        abd.uEdge = ABE_RIGHT;
+        if (!_isRegistered) return;
+        if (_isSettingPosition) return;
 
-        // Get screen dimensions in physical pixels
-        var source = PresentationSource.FromVisual(_window);
-        double dpiScaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        double dpiScaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+        _isSettingPosition = true;
+        try
+        {
+            var abd = NewAppBarData();
+            abd.uEdge = ABE_RIGHT;
 
-        // Get the target monitor's bounds
-        var monitorBounds = GetTargetMonitorBounds();
-        int monLeft = monitorBounds.Left;
-        int monTop = monitorBounds.Top;
-        int monRight = monitorBounds.Right;
-        int monBottom = monitorBounds.Bottom;
+            // Get screen dimensions in physical pixels
+            var source = PresentationSource.FromVisual(_window);
+            double dpiScaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double dpiScaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
 
-        int physicalWidth = (int)(_appBarWidth * dpiScaleX);
+            // Get the target monitor's bounds
+            var monitorBounds = GetTargetMonitorBounds();
+            int monLeft = monitorBounds.Left;
+            int monTop = monitorBounds.Top;
+            int monRight = monitorBounds.Right;
+            int monBottom = monitorBounds.Bottom;
 
-        abd.rc.Left = monRight - physicalWidth;
-        abd.rc.Top = monTop;
-        abd.rc.Right = monRight;
-        abd.rc.Bottom = monBottom;
+            int physicalWidth = (int)(_appBarWidth * dpiScaleX);
 
-        // Query position (system adjusts for other AppBars)
-        SHAppBarMessage(ABM_QUERYPOS, ref abd);
+            abd.rc.Left = monRight - physicalWidth;
+            abd.rc.Top = monTop;
+            abd.rc.Right = monRight;
+            abd.rc.Bottom = monBottom;
 
-        // Set final position
-        abd.uEdge = ABE_RIGHT;
-        abd.rc.Left = abd.rc.Right - physicalWidth;
-        SHAppBarMessage(ABM_SETPOS, ref abd);
+            // Query position (system adjusts for other AppBars)
+            SHAppBarMessage(ABM_QUERYPOS, ref abd);
 
-        // Move the WPF window to the final rect (convert back to WPF units)
-        double wpfLeft = abd.rc.Left / dpiScaleX;
-        double wpfTop = abd.rc.Top / dpiScaleY;
-        double wpfWidth = (abd.rc.Right - abd.rc.Left) / dpiScaleX;
-        double wpfHeight = (abd.rc.Bottom - abd.rc.Top) / dpiScaleY;
+            // Set final position
+            abd.uEdge = ABE_RIGHT;
+            abd.rc.Left = abd.rc.Right - physicalWidth;
+            SHAppBarMessage(ABM_SETPOS, ref abd);
 
-        _window.Left = wpfLeft;
-        _window.Top = wpfTop;
-        _window.Width = wpfWidth;
-        _window.Height = wpfHeight;
+            // Move the WPF window to the final rect (convert back to WPF units)
+            double wpfLeft = abd.rc.Left / dpiScaleX;
+            double wpfTop = abd.rc.Top / dpiScaleY;
+            double wpfWidth = (abd.rc.Right - abd.rc.Left) / dpiScaleX;
+            double wpfHeight = (abd.rc.Bottom - abd.rc.Top) / dpiScaleY;
+
+            _window.Left = wpfLeft;
+            _window.Top = wpfTop;
+            _window.Width = wpfWidth;
+            _window.Height = wpfHeight;
+        }
+        finally
+        {
+            _isSettingPosition = false;
+        }
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -238,8 +250,11 @@ public class AppBarManager : IDisposable
 
         if (msg == 0x0047) // WM_WINDOWPOSCHANGED
         {
-            var abd = NewAppBarData();
-            SHAppBarMessage(ABM_WINDOWPOSCHANGED, ref abd);
+            if (_isRegistered && !_isSettingPosition)
+            {
+                var abd = NewAppBarData();
+                SHAppBarMessage(ABM_WINDOWPOSCHANGED, ref abd);
+            }
         }
 
         return IntPtr.Zero;
@@ -271,7 +286,8 @@ public class AppBarManager : IDisposable
 
     /// <summary>
     /// Get the pixel bounds of the target monitor.
-    /// Returns working area (excludes taskbar) for the selected monitor.
+    /// Returns full monitor bounds (NOT working area), otherwise AppBar callbacks
+    /// can repeatedly shrink work area and push the bar left on each reposition.
     /// </summary>
     private RECT GetTargetMonitorBounds()
     {
@@ -291,13 +307,13 @@ public class AppBarManager : IDisposable
                 var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
                 if (GetMonitorInfo(hMonitor, ref mi))
                 {
-                    return mi.rcWork;
+                    return mi.rcMonitor;
                 }
             }
             targetScreen = WinForms.Screen.PrimaryScreen!;
         }
 
-        var wa = targetScreen.WorkingArea;
+        var wa = targetScreen.Bounds;
         return new RECT
         {
             Left = wa.Left,

@@ -167,6 +167,21 @@
                         </div>
                     </section>
 
+                    <!-- Hotkeys -->
+                    <HotkeySettingsPanel :settings="hotkeySettingsLocal" @update="onHotkeySettingsUpdate" />
+
+                    <!-- Privacy Mode (TASK-0303) -->
+                    <section class="settings-section">
+                        <h3 class="section-title">🔒 隐私模式</h3>
+                        <div class="field checkbox-field">
+                            <label class="checkbox-label">
+                                <input v-model="privacyEnabled" type="checkbox" />
+                                启用隐私模式
+                            </label>
+                            <p class="field-hint">开启后，截图、剪贴板、文件读写等敏感操作将强制确认</p>
+                        </div>
+                    </section>
+
                     <!-- About -->
                     <section class="settings-section">
                         <h3 class="section-title">关于</h3>
@@ -186,8 +201,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import type { AppConfig } from '@/types'
+import type { HotkeySettings } from '@/types'
+import HotkeySettingsPanel from './HotkeySettings.vue'
 import modelPresets from '@/config/model-presets.json'
 
 type ProviderPreset = {
@@ -237,6 +254,24 @@ const localConfig = reactive<AppConfig>({
     searxngUrl: 'http://localhost:8888',
     searxngAutoStartDocker: true
 })
+
+const hotkeySettingsLocal = ref<HotkeySettings>({
+    enabled: true,
+    bindings: [
+        { action: 'activate', modifiers: 'Ctrl+Shift', key: 'Space' },
+        { action: 'translate', modifiers: 'Ctrl+Shift', key: 'T' },
+        { action: 'explain', modifiers: 'Ctrl+Shift', key: 'X' },
+        { action: 'screenshot', modifiers: 'Ctrl+Shift', key: 'S' },
+    ]
+})
+
+// Privacy mode state (TASK-0303)
+const privacyEnabled = ref(false)
+
+function onHotkeySettingsUpdate(settings: HotkeySettings) {
+    hotkeySettingsLocal.value = settings
+    localConfig.hotkeySettings = settings
+}
 
 const selectedProviderPreset = computed(() =>
     providerPresets.find((p) => p.name === (localConfig.providerName || '').trim())
@@ -292,6 +327,13 @@ watch(
     (v) => {
         if (v) {
             Object.assign(localConfig, props.config)
+            if (props.config.hotkeySettings) {
+                hotkeySettingsLocal.value = {
+                    enabled: props.config.hotkeySettings.enabled,
+                    bindings: props.config.hotkeySettings.bindings.map(b => ({ ...b })),
+                }
+            }
+            privacyEnabled.value = props.config.privacyMode?.enabled ?? false
         }
     }
 )
@@ -301,12 +343,22 @@ watch(
     (v) => {
         if (!props.visible) return
         Object.assign(localConfig, v)
+        if (v.hotkeySettings) {
+            hotkeySettingsLocal.value = {
+                enabled: v.hotkeySettings.enabled,
+                bindings: v.hotkeySettings.bindings.map(b => ({ ...b })),
+            }
+        }
+        privacyEnabled.value = v.privacyMode?.enabled ?? false
     },
     { deep: true }
 )
 
 function save() {
-    emit('save', { ...localConfig })
+    emit('save', {
+        ...localConfig,
+        privacyMode: { enabled: privacyEnabled.value },
+    })
     emit('close')
 }
 </script>
@@ -459,6 +511,13 @@ function save() {
     align-items: center;
     color: var(--text-secondary);
     font-size: var(--font-size-sm);
+}
+
+.field-hint {
+    margin-top: 4px;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted, #6b7280);
+    line-height: 1.4;
 }
 
 .field-row {

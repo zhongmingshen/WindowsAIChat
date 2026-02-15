@@ -118,6 +118,110 @@ export function useBridge() {
     send("regenerate", { messageId });
   }
 
+  /**
+   * Query clipboard history from backend.
+   */
+  function getClipboardHistory(
+    page: number = 1,
+    pageSize: number = 20,
+    search: string = "",
+  ) {
+    send("clipboard_history_query", { page, pageSize, search });
+  }
+
+  /**
+   * Perform a clipboard action (pin, delete, copy, clear_all).
+   */
+  function clipboardAction(
+    action: "pin" | "delete" | "copy" | "clear_all",
+    id?: number,
+  ) {
+    send("clipboard_action", { action, id });
+  }
+
+  /**
+   * Query memory/preferences from backend.
+   */
+  function getMemoryPreferences(search: string = "") {
+    send("memory_query", { search });
+  }
+
+  /**
+   * Perform a memory action (edit, delete, clear_all).
+   */
+  function memoryAction(
+    action: "edit" | "delete" | "clear_all",
+    id?: number,
+    value?: string,
+  ) {
+    send("memory_action", { action, id, value });
+  }
+
+  // ─── Operation Log Methods (TASK-0203) ────────────────
+
+  /**
+   * Query operation logs from backend.
+   */
+  function getOperationLogs(params: {
+    from?: string;
+    to?: string;
+    riskLevel?: string | null;
+    toolName?: string | null;
+    status?: string | null;
+    page?: number;
+    pageSize?: number;
+  }) {
+    send("operation_log_query", params);
+  }
+
+  /**
+   * Export operation logs as CSV.
+   */
+  function exportOperationLogsCsv(params: {
+    from?: string;
+    to?: string;
+    riskLevel?: string | null;
+    toolName?: string | null;
+    status?: string | null;
+  }) {
+    send("operation_log_export", params);
+  }
+
+  // ─── Privacy Mode Methods (TASK-0303) ────────────────
+
+  /**
+   * Toggle privacy mode on/off.
+   */
+  function togglePrivacyMode(
+    enabled: boolean,
+    password?: string | null,
+    setPassword?: string | null,
+    alwaysConfirmTools?: string[],
+  ) {
+    send("privacy_mode_toggle", {
+      enabled,
+      password,
+      setPassword,
+      alwaysConfirmTools,
+    });
+  }
+
+  /**
+   * Query current privacy mode status.
+   */
+  function queryPrivacyMode() {
+    send("privacy_mode_query", {});
+  }
+
+  // ─── Background Task Methods (TASK-0301) ────────────────
+
+  /**
+   * Query current background tasks from backend.
+   */
+  function queryBackgroundTasks() {
+    send("background_tasks_query", {});
+  }
+
   return {
     isWebView,
     send,
@@ -132,5 +236,14 @@ export function useBridge() {
     getConfig,
     respondToolConfirm,
     regenerateMessage,
+    getClipboardHistory,
+    clipboardAction,
+    getMemoryPreferences,
+    memoryAction,
+    getOperationLogs,
+    exportOperationLogsCsv,
+    togglePrivacyMode,
+    queryPrivacyMode,
+    queryBackgroundTasks,
   };
 }

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -10,6 +11,7 @@ using AIChat.App.Bridge;
 using AIChat.App.Models;
 using AIChat.App.Services;
 using AIChat.App.Services.AIProvider;
+using Microsoft.Toolkit.Uwp.Notifications;
 using Forms = System.Windows.Forms;
 
 namespace AIChat.App;
@@ -27,6 +29,11 @@ public partial class MainWindow : Window
     private ConversationManager? _conversationManager;
     private SettingsManager? _settingsManager;
     private OpenAICompatibleProvider? _aiProvider;
+    private HotkeyManager? _hotkeyManager;
+    private DatabaseService? _databaseService;
+    private ClipboardMonitorService? _clipboardMonitor;
+    private MemoryService? _memoryService;
+    private BackgroundTaskManager? _backgroundTaskManager;
     private string _currentMode = "appbar";
     private bool _isShuttingDown;
     private bool _reallyClosing;
@@ -180,6 +187,30 @@ public partial class MainWindow : Window
             HandleGetConversations();
             LocalLogger.Info("Initial config pushed to frontend.");
 
+            // ─── SQLite Database ────────────────────────
+            _databaseService = new DatabaseService();
+            await _databaseService.InitializeAsync();
+            LocalLogger.Info("DatabaseService initialized.");
+
+            // ─── Memory Service ────────────────────────
+            _memoryService = new MemoryService(_databaseService);
+            await _memoryService.DecayUnusedPreferencesAsync();
+            LocalLogger.Info("MemoryService initialized, preference decay executed.");
+
+            // ─── Background Task Manager (TASK-0301) ────────────────────────
+            _backgroundTaskManager = new BackgroundTaskManager();
+            LocalLogger.Info("BackgroundTaskManager initialized.");
+
+            // Register Toast activation handler
+            ToastNotificationManagerCompat.OnActivated += OnToastActivated;
+            LocalLogger.Info("Toast activation handler registered.");
+
+            // ─── Clipboard Monitor ────────────────────────
+            InitializeClipboardMonitor();
+
+            // ─── Global Hotkeys ────────────────────────
+            InitializeHotkeys(settings.Hotkeys);
+
             // ─── System Tray Icon ────────────────────────
             InitializeNotifyIcon();
 
@@ -187,7 +218,7 @@ public partial class MainWindow : Window
             if (settings.Sidebar.StartMinimized)
             {
                 LocalLogger.Info("StartMinimized enabled, hiding window to tray.");
-                Hide();
+                HideToTray();
             }
 
             // ─── Start With Windows (ensure registry matches setting) ────────────────────────
@@ -283,6 +314,50 @@ public partial class MainWindow : Window
 
                 case "restart_mcp_server":
                     await HandleRestartMcpServer(e.Payload);
+                    break;
+
+                case "update_hotkeys":
+                    await HandleUpdateHotkeys(e.Payload);
+                    break;
+
+                case "get_hotkey_settings":
+                    HandleGetHotkeySettings();
+                    break;
+
+                case "clipboard_history_query":
+                    await HandleClipboardHistoryQuery(e.Payload);
+                    break;
+
+                case "clipboard_action":
+                    await HandleClipboardAction(e.Payload);
+                    break;
+
+                case "memory_query":
+                    await HandleMemoryQuery(e.Payload);
+                    break;
+
+                case "memory_action":
+                    await HandleMemoryAction(e.Payload);
+                    break;
+
+                case "operation_log_query":
+                    await HandleOperationLogQuery(e.Payload);
+                    break;
+
+                case "operation_log_export":
+                    await HandleOperationLogExport(e.Payload);
+                    break;
+
+                case "privacy_mode_toggle":
+                    await HandlePrivacyModeToggle(e.Payload);
+                    break;
+
+                case "privacy_mode_query":
+                    HandlePrivacyModeQuery();
+                    break;
+
+                case "background_tasks_query":
+                    HandleBackgroundTasksQuery();
                     break;
 
                 default:
@@ -508,6 +583,48 @@ public partial class MainWindow : Window
             settings.Searxng.AutoStartDocker = autoDockerEl.GetBoolean();
         }
 
+        // Handle hotkey settings update via the general config path
+        if (update.TryGetProperty("hotkeySettings", out var hotkeyEl) &&
+            hotkeyEl.ValueKind == JsonValueKind.Object)
+        {
+            try
+            {
+                var hotkeySettings = JsonSerializer.Deserialize<HotkeySettings>(hotkeyEl.GetRawText());
+                if (hotkeySettings != null)
+                {
+                    settings.Hotkeys = hotkeySettings;
+                    _hotkeyManager?.RegisterFromSettings(hotkeySettings);
+                    LocalLogger.Info("Hotkey settings updated via config update.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.Error("Failed to parse hotkeySettings in config update.", ex);
+            }
+        }
+
+        // Handle privacy mode settings via the general config path (TASK-0303)
+        if (update.TryGetProperty("privacyMode", out var privacyEl) &&
+            privacyEl.ValueKind == JsonValueKind.Object)
+        {
+            try
+            {
+                if (privacyEl.TryGetProperty("enabled", out var privEnabledEl) &&
+                    (privEnabledEl.ValueKind == JsonValueKind.True || privEnabledEl.ValueKind == JsonValueKind.False))
+                {
+                    var newEnabled = privEnabledEl.GetBoolean();
+                    if (newEnabled != settings.Privacy.Enabled)
+                    {
+                        await TogglePrivacyModeAsync(newEnabled);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.Error("Failed to parse privacyMode in config update.", ex);
+            }
+        }
+
         await _settingsManager.SaveSettingsAsync();
         LocalLogger.Info("Settings saved to disk.");
 
@@ -585,7 +702,436 @@ public partial class MainWindow : Window
             _mcpManager,
             _conversationManager,
             _bridge,
-            _settingsManager.Settings.AI.MaxToolCallRounds);
+            _settingsManager.Settings.AI.MaxToolCallRounds,
+            _memoryService,
+            _databaseService,
+            _backgroundTaskManager);
+
+        // Sync privacy settings to orchestrator (TASK-0303)
+        _orchestrator.SetPrivacySettings(_settingsManager.Settings.Privacy);
+    }
+
+    // ─── Global Hotkeys ────────────────────────
+
+    private void InitializeHotkeys(HotkeySettings hotkeySettings)
+    {
+        try
+        {
+            _hotkeyManager = new HotkeyManager(this);
+            _hotkeyManager.Initialize();
+
+            _hotkeyManager.HotkeyTriggered += OnHotkeyTriggered;
+            _hotkeyManager.HotkeyRegistrationFailed += OnHotkeyRegistrationFailed;
+
+            _hotkeyManager.RegisterFromSettings(hotkeySettings);
+            LocalLogger.Info("Global hotkeys initialized.");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("InitializeHotkeys failed (non-fatal).", ex);
+        }
+    }
+
+    private void OnHotkeyTriggered(string action, string? selectedText)
+    {
+        LocalLogger.Info($"Hotkey triggered: action={action}, hasText={selectedText != null}");
+
+        switch (action)
+        {
+            case "activate":
+                // Toggle window visibility
+                if (IsVisible)
+                {
+                    HideToTray();
+                }
+                else
+                {
+                    ShowFromTray();
+                }
+                break;
+
+            case "translate":
+                ShowFromTray();
+                if (!string.IsNullOrWhiteSpace(selectedText) && _orchestrator != null)
+                {
+                    _bridge?.SendHotkeyTriggered(action, selectedText);
+                    _ = _orchestrator.ProcessUserMessageAsync($"请将以下文本翻译为中文（如果原文是中文则翻译为英文）：\n\n{selectedText}");
+                    HandleGetConversations();
+                }
+                else
+                {
+                    _bridge?.SendHotkeyTriggered(action, null);
+                }
+                break;
+
+            case "explain":
+                ShowFromTray();
+                if (!string.IsNullOrWhiteSpace(selectedText) && _orchestrator != null)
+                {
+                    _bridge?.SendHotkeyTriggered(action, selectedText);
+                    _ = _orchestrator.ProcessUserMessageAsync($"请解释以下代码/文本：\n\n{selectedText}");
+                    HandleGetConversations();
+                }
+                else
+                {
+                    _bridge?.SendHotkeyTriggered(action, null);
+                }
+                break;
+
+            case "screenshot":
+                ShowFromTray();
+                _bridge?.SendHotkeyTriggered(action, null);
+                // Screenshot analysis: notify frontend, the AI can use mcp-window-manager screenshot tool
+                if (_orchestrator != null)
+                {
+                    _ = _orchestrator.ProcessUserMessageAsync("请截取当前屏幕并分析截图内容。");
+                    HandleGetConversations();
+                }
+                break;
+
+            default:
+                LocalLogger.Warn($"Unknown hotkey action: {action}");
+                break;
+        }
+    }
+
+    private void OnHotkeyRegistrationFailed(string action, string keyCombo, string errorMsg)
+    {
+        LocalLogger.Warn($"Hotkey registration failed: {action} ({keyCombo}): {errorMsg}");
+        // Notify frontend about the failure
+        _bridge?.Send("hotkey_error", new { action, keyCombo, message = errorMsg });
+    }
+
+    private async Task HandleUpdateHotkeys(object? payload)
+    {
+        if (payload == null || _settingsManager == null) return;
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            var hotkeySettings = JsonSerializer.Deserialize<HotkeySettings>(json);
+            if (hotkeySettings != null)
+            {
+                _settingsManager.Settings.Hotkeys = hotkeySettings;
+                await _settingsManager.SaveSettingsAsync();
+
+                _hotkeyManager?.RegisterFromSettings(hotkeySettings);
+
+                _bridge?.Send("hotkey_settings_updated", new
+                {
+                    enabled = hotkeySettings.Enabled,
+                    bindings = hotkeySettings.Bindings
+                });
+
+                LocalLogger.Info("Hotkey settings updated and re-registered.");
+            }
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleUpdateHotkeys error.", ex);
+            _bridge?.SendError($"更新热键配置失败: {ex.Message}");
+        }
+    }
+
+    private void HandleGetHotkeySettings()
+    {
+        if (_settingsManager == null) return;
+
+        var settings = _settingsManager.Settings.Hotkeys;
+        _bridge?.Send("hotkey_settings", new
+        {
+            enabled = settings.Enabled,
+            bindings = settings.Bindings
+        });
+    }
+
+    // ─── Clipboard Monitor ────────────────────────
+
+    private void InitializeClipboardMonitor()
+    {
+        if (_databaseService == null) return;
+
+        try
+        {
+            _clipboardMonitor = new ClipboardMonitorService(this, _databaseService);
+            _clipboardMonitor.NewEntryReceived += OnClipboardNewEntry;
+            _clipboardMonitor.StartListening();
+            LocalLogger.Info("Clipboard monitor initialized.");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("InitializeClipboardMonitor failed (non-fatal).", ex);
+        }
+    }
+
+    private void OnClipboardNewEntry(ClipboardEntry entry, string? aiSuggestion)
+    {
+        // 推送新条目到前端
+        _bridge?.SendClipboardNewEntry(entry, aiSuggestion);
+    }
+
+    private async Task HandleClipboardHistoryQuery(object? payload)
+    {
+        if (_databaseService == null || payload == null) return;
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            var data = JsonSerializer.Deserialize<JsonElement>(json);
+
+            var page = data.TryGetProperty("page", out var pageEl) && pageEl.TryGetInt32(out var p) ? p : 1;
+            var pageSize = data.TryGetProperty("pageSize", out var sizeEl) && sizeEl.TryGetInt32(out var s) ? s : 20;
+            var search = data.TryGetProperty("search", out var searchEl) ? searchEl.GetString() : null;
+
+            var entries = await _databaseService.GetClipboardHistoryAsync(page, pageSize, search);
+            var total = await _databaseService.GetClipboardCountAsync(search);
+
+            _bridge?.SendClipboardHistoryResult(entries, total, page);
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleClipboardHistoryQuery error.", ex);
+        }
+    }
+
+    private async Task HandleClipboardAction(object? payload)
+    {
+        if (_databaseService == null || payload == null) return;
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            var data = JsonSerializer.Deserialize<JsonElement>(json);
+
+            var action = data.TryGetProperty("action", out var actionEl) ? actionEl.GetString() : null;
+            var id = data.TryGetProperty("id", out var idEl) && idEl.TryGetInt32(out var entryId) ? entryId : 0;
+
+            switch (action)
+            {
+                case "pin":
+                    if (id > 0) await _databaseService.ToggleClipboardPinAsync(id);
+                    break;
+
+                case "delete":
+                    if (id > 0) await _databaseService.DeleteClipboardEntryAsync(id);
+                    break;
+
+                case "copy":
+                    if (id > 0)
+                    {
+                        // Find specific entry to copy
+                        var allEntries = await _databaseService.GetClipboardHistoryAsync(1, 500);
+                        var entry = allEntries.FirstOrDefault(e => e.Id == id);
+                        if (entry != null)
+                        {
+                            // Set ignore flag before writing to clipboard
+                            _clipboardMonitor?.SetIgnoreSelfWrite(true);
+                            Dispatcher.Invoke(() =>
+                            {
+                                try
+                                {
+                                    System.Windows.Clipboard.SetText(entry.Content);
+                                }
+                                catch (Exception ex)
+                                {
+                                    LocalLogger.Error("Clipboard copy failed.", ex);
+                                    _clipboardMonitor?.SetIgnoreSelfWrite(false);
+                                }
+                            });
+                        }
+                    }
+                    break;
+
+                case "clear_all":
+                    await _databaseService.ClearAllClipboardAsync(includePinned: true);
+                    break;
+            }
+
+            // 操作后发送更新后的数据给前端
+            var updatedEntries = await _databaseService.GetClipboardHistoryAsync(1, 20);
+            var total = await _databaseService.GetClipboardCountAsync();
+            _bridge?.SendClipboardHistoryResult(updatedEntries, total, 1);
+
+            LocalLogger.Info($"HandleClipboardAction: action={action}, id={id}");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleClipboardAction error.", ex);
+        }
+    }
+
+    // ─── Memory/Preference Handlers (TASK-0202) ────────────────
+
+    private async Task HandleMemoryQuery(object? payload)
+    {
+        if (_memoryService == null || _bridge == null) return;
+
+        try
+        {
+            string? search = null;
+            if (payload != null)
+            {
+                var json = JsonSerializer.Serialize(payload);
+                var data = JsonSerializer.Deserialize<JsonElement>(json);
+                search = data.TryGetProperty("search", out var searchEl) ? searchEl.GetString() : null;
+            }
+
+            var preferences = await _memoryService.SearchPreferencesAsync(search);
+            _bridge.SendMemoryResult(preferences);
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleMemoryQuery error.", ex);
+        }
+    }
+
+    private async Task HandleMemoryAction(object? payload)
+    {
+        if (_memoryService == null || _bridge == null || payload == null) return;
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            var data = JsonSerializer.Deserialize<JsonElement>(json);
+
+            var action = data.TryGetProperty("action", out var actionEl) ? actionEl.GetString() : null;
+            var id = data.TryGetProperty("id", out var idEl) && idEl.TryGetInt32(out var prefId) ? prefId : 0;
+
+            switch (action)
+            {
+                case "edit":
+                    var newValue = data.TryGetProperty("value", out var valueEl) ? valueEl.GetString() : null;
+                    if (id > 0 && newValue != null)
+                    {
+                        await _memoryService.EditPreferenceByIdAsync(id, newValue);
+                        _bridge.SendMemoryActionResult("edit", true, "偏好已更新");
+                    }
+                    break;
+
+                case "delete":
+                    if (id > 0)
+                    {
+                        await _memoryService.DeletePreferenceByIdAsync(id);
+                        _bridge.SendMemoryActionResult("delete", true, "偏好已删除");
+                    }
+                    break;
+
+                case "clear_all":
+                    await _memoryService.ClearAllPreferencesAsync();
+                    _bridge.SendMemoryActionResult("clear_all", true, "所有偏好已清除");
+                    break;
+            }
+
+            // 操作后发送更新后的数据给前端
+            var updatedPrefs = await _memoryService.GetAllPreferencesAsync();
+            _bridge.SendMemoryResult(updatedPrefs);
+
+            LocalLogger.Info($"HandleMemoryAction: action={action}, id={id}");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleMemoryAction error.", ex);
+            _bridge.SendMemoryActionResult("error", false, ex.Message);
+        }
+    }
+
+    // ─── Operation Log Handlers (TASK-0203) ────────────────
+
+    private async Task HandleOperationLogQuery(object? payload)
+    {
+        if (_databaseService == null || _bridge == null || payload == null) return;
+
+        try
+        {
+            var json = JsonSerializer.Serialize(payload);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            DateTime? from = null, to = null;
+            string? riskLevel = null, toolName = null, status = null;
+            int page = 1, pageSize = 50;
+
+            if (root.TryGetProperty("from", out var fromEl) && fromEl.ValueKind == JsonValueKind.String)
+            {
+                var fromStr = fromEl.GetString();
+                if (!string.IsNullOrEmpty(fromStr) && DateTime.TryParse(fromStr, out var fromDt))
+                    from = fromDt;
+            }
+            if (root.TryGetProperty("to", out var toEl) && toEl.ValueKind == JsonValueKind.String)
+            {
+                var toStr = toEl.GetString();
+                if (!string.IsNullOrEmpty(toStr) && DateTime.TryParse(toStr, out var toDt))
+                    to = toDt.Date.AddDays(1).AddSeconds(-1); // 包含当天整天
+            }
+            if (root.TryGetProperty("riskLevel", out var riskEl) && riskEl.ValueKind == JsonValueKind.String)
+                riskLevel = riskEl.GetString();
+            if (root.TryGetProperty("toolName", out var toolEl) && toolEl.ValueKind == JsonValueKind.String)
+                toolName = toolEl.GetString();
+            if (root.TryGetProperty("status", out var statusEl) && statusEl.ValueKind == JsonValueKind.String)
+                status = statusEl.GetString();
+            if (root.TryGetProperty("page", out var pageEl) && pageEl.TryGetInt32(out var p))
+                page = p;
+            if (root.TryGetProperty("pageSize", out var psEl) && psEl.TryGetInt32(out var ps))
+                pageSize = ps;
+
+            var logs = await _databaseService.QueryLogsAsync(from, to, riskLevel, toolName, page, pageSize, status);
+            var total = await _databaseService.GetLogCountAsync(from, to, riskLevel, toolName, status);
+            var stats = await _databaseService.GetLogStatsAsync();
+
+            _bridge.SendOperationLogResult(logs, total, page, stats);
+            LocalLogger.Info($"HandleOperationLogQuery: returned {logs.Count} logs, total={total}, page={page}");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleOperationLogQuery error.", ex);
+            _bridge?.SendError(ex.Message);
+        }
+    }
+
+    private async Task HandleOperationLogExport(object? payload)
+    {
+        if (_databaseService == null || _bridge == null) return;
+
+        try
+        {
+            DateTime? from = null, to = null;
+            string? riskLevel = null, toolName = null, status = null;
+
+            if (payload != null)
+            {
+                var json = JsonSerializer.Serialize(payload);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("from", out var fromEl) && fromEl.ValueKind == JsonValueKind.String)
+                {
+                    var fromStr = fromEl.GetString();
+                    if (!string.IsNullOrEmpty(fromStr) && DateTime.TryParse(fromStr, out var fromDt))
+                        from = fromDt;
+                }
+                if (root.TryGetProperty("to", out var toEl) && toEl.ValueKind == JsonValueKind.String)
+                {
+                    var toStr = toEl.GetString();
+                    if (!string.IsNullOrEmpty(toStr) && DateTime.TryParse(toStr, out var toDt))
+                        to = toDt.Date.AddDays(1).AddSeconds(-1);
+                }
+                if (root.TryGetProperty("riskLevel", out var riskEl) && riskEl.ValueKind == JsonValueKind.String)
+                    riskLevel = riskEl.GetString();
+                if (root.TryGetProperty("toolName", out var toolEl) && toolEl.ValueKind == JsonValueKind.String)
+                    toolName = toolEl.GetString();
+                if (root.TryGetProperty("status", out var statusEl) && statusEl.ValueKind == JsonValueKind.String)
+                    status = statusEl.GetString();
+            }
+
+            var csv = await _databaseService.ExportLogsCsvAsync(from, to, riskLevel, toolName, status);
+            _bridge.SendOperationLogExportResult(csv);
+            LocalLogger.Info($"HandleOperationLogExport: csvLen={csv.Length}");
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandleOperationLogExport error.", ex);
+            _bridge?.SendError(ex.Message);
+        }
     }
 
     private object BuildFrontendConfig()
@@ -618,6 +1164,17 @@ public partial class MainWindow : Window
             startMinimized = settings.Sidebar.StartMinimized,
             searxngUrl = settings.Searxng.Url,
             searxngAutoStartDocker = settings.Searxng.AutoStartDocker,
+            hotkeySettings = new
+            {
+                enabled = settings.Hotkeys.Enabled,
+                bindings = settings.Hotkeys.Bindings
+            },
+            privacyMode = new
+            {
+                enabled = settings.Privacy.Enabled,
+                requirePassword = settings.Privacy.RequirePasswordToDisable,
+                alwaysConfirmTools = settings.Privacy.AlwaysConfirmTools
+            },
             settingsJson = JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }),
             mcpServersJson = JsonSerializer.Serialize(_settingsManager.McpConfig, new JsonSerializerOptions { WriteIndented = true })
         };
@@ -781,7 +1338,7 @@ public partial class MainWindow : Window
     private void Close_Click(object sender, RoutedEventArgs e)
     {
         LocalLogger.Info("Close_Click invoked — hiding to tray.");
-        Hide();
+        HideToTray();
     }
 
     private async void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -790,7 +1347,7 @@ public partial class MainWindow : Window
         if (!_reallyClosing)
         {
             e.Cancel = true;
-            Hide();
+            HideToTray();
             return;
         }
 
@@ -805,9 +1362,22 @@ public partial class MainWindow : Window
             _notifyIcon?.Dispose();
             _notifyIcon = null;
 
+            _hotkeyManager?.Dispose();
+            _hotkeyManager = null;
+
+            _clipboardMonitor?.Dispose();
+            _clipboardMonitor = null;
+
+            _databaseService?.Dispose();
+            _databaseService = null;
+
             _appBarManager?.Dispose();
             _floatingManager?.Deactivate();
             _aiProvider?.Dispose();
+
+            // Unregister Toast handler (TASK-0301)
+            try { ToastNotificationManagerCompat.Uninstall(); }
+            catch { /* ignore cleanup errors */ }
 
             if (_settingsManager != null)
             {
@@ -837,6 +1407,8 @@ public partial class MainWindow : Window
 
     // ─── System Tray ────────────────────────
 
+    private Forms.ToolStripMenuItem? _privacyMenuItem;
+
     private void InitializeNotifyIcon()
     {
         _notifyIcon = new Forms.NotifyIcon
@@ -846,12 +1418,25 @@ public partial class MainWindow : Window
         };
 
         // Create a simple icon programmatically (blue circle with "AI" text)
-        _notifyIcon.Icon = CreateTrayIcon();
+        var isPrivacyOn = _settingsManager?.Settings.Privacy.Enabled == true;
+        _notifyIcon.Icon = isPrivacyOn ? CreatePrivacyTrayIcon() : CreateTrayIcon();
 
         // Right-click context menu
         var contextMenu = new Forms.ContextMenuStrip();
         contextMenu.Items.Add("显示窗口", null, (_, _) => Dispatcher.Invoke(ShowFromTray));
         contextMenu.Items.Add(new Forms.ToolStripSeparator());
+
+        // Privacy mode toggle menu item
+        _privacyMenuItem = new Forms.ToolStripMenuItem(
+            isPrivacyOn ? "🔴 关闭隐私模式" : "🔒 开启隐私模式");
+        _privacyMenuItem.Click += (_, _) => Dispatcher.Invoke(() =>
+        {
+            var current = _settingsManager?.Settings.Privacy.Enabled ?? false;
+            _ = TogglePrivacyModeAsync(!current);
+        });
+        contextMenu.Items.Add(_privacyMenuItem);
+        contextMenu.Items.Add(new Forms.ToolStripSeparator());
+
         contextMenu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(ExitFromTray));
         _notifyIcon.ContextMenuStrip = contextMenu;
 
@@ -896,6 +1481,37 @@ public partial class MainWindow : Window
         return clonedIcon;
     }
 
+    /// <summary>Create a red/locked tray icon for privacy mode (TASK-0303)</summary>
+    private static System.Drawing.Icon CreatePrivacyTrayIcon()
+    {
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(System.Drawing.Color.Transparent);
+
+            // Red circle background
+            using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(220, 38, 38));
+            g.FillEllipse(brush, 1, 1, 30, 30);
+
+            // Lock icon "🔒" text
+            using var font = new System.Drawing.Font("Segoe UI", 14, System.Drawing.FontStyle.Bold);
+            using var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+            var sf = new System.Drawing.StringFormat
+            {
+                Alignment = System.Drawing.StringAlignment.Center,
+                LineAlignment = System.Drawing.StringAlignment.Center
+            };
+            g.DrawString("🔒", font, textBrush, new System.Drawing.RectangleF(0, -1, 32, 32), sf);
+        }
+        var hIcon = bmp.GetHicon();
+        var tempIcon = System.Drawing.Icon.FromHandle(hIcon);
+        var clonedIcon = (System.Drawing.Icon)tempIcon.Clone();
+        tempIcon.Dispose();
+        DestroyIcon(hIcon);
+        return clonedIcon;
+    }
+
     private void ShowFromTray()
     {
         Show();
@@ -907,14 +1523,199 @@ public partial class MainWindow : Window
         {
             _appBarManager.Register(_settingsManager.Settings.Sidebar.Width, _settingsManager.Settings.Sidebar.Monitor);
         }
+        else if (_currentMode == "floating" && _floatingManager != null)
+        {
+            var width = _settingsManager?.Settings.Sidebar.Width ?? 400;
+            var monitor = _settingsManager?.Settings.Sidebar.Monitor ?? -1;
+            _floatingManager.Activate(width, monitor);
+        }
 
         LocalLogger.Info("Window restored from tray.");
+    }
+
+    private void HideToTray()
+    {
+        if (_currentMode == "appbar")
+        {
+            _appBarManager?.Unregister();
+        }
+        else
+        {
+            _floatingManager?.Deactivate();
+        }
+
+        Hide();
+        LocalLogger.Info("Window hidden to tray and mode-specific docking released.");
     }
 
     private void ExitFromTray()
     {
         _reallyClosing = true;
         Close();
+    }
+
+    // ─── Privacy Mode (TASK-0303) ────────────────────────
+
+    private async Task HandlePrivacyModeToggle(object? payload)
+    {
+        try
+        {
+            if (_settingsManager == null) return;
+
+            var json = JsonSerializer.Serialize(payload);
+            var data = JsonSerializer.Deserialize<JsonElement>(json);
+
+            var enabled = data.TryGetProperty("enabled", out var enabledEl) && enabledEl.GetBoolean();
+            string? password = data.TryGetProperty("password", out var pwEl) && pwEl.ValueKind == JsonValueKind.String
+                ? pwEl.GetString() : null;
+
+            var settings = _settingsManager.Settings;
+
+            // If trying to disable and password is required, verify password
+            if (!enabled && settings.Privacy.RequirePasswordToDisable && !string.IsNullOrEmpty(settings.Privacy.PasswordHash))
+            {
+                var inputHash = ComputeSha256(password ?? "");
+                if (!string.Equals(inputHash, settings.Privacy.PasswordHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _bridge?.SendError("密码错误，无法关闭隐私模式");
+                    return;
+                }
+            }
+
+            // If setting password
+            if (data.TryGetProperty("setPassword", out var setPwEl) && setPwEl.ValueKind == JsonValueKind.String)
+            {
+                var newPassword = setPwEl.GetString();
+                if (!string.IsNullOrEmpty(newPassword))
+                {
+                    settings.Privacy.PasswordHash = ComputeSha256(newPassword);
+                    settings.Privacy.RequirePasswordToDisable = true;
+                }
+                else
+                {
+                    settings.Privacy.PasswordHash = null;
+                    settings.Privacy.RequirePasswordToDisable = false;
+                }
+            }
+
+            // If updating alwaysConfirmTools
+            if (data.TryGetProperty("alwaysConfirmTools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array)
+            {
+                var tools = new List<string>();
+                foreach (var item in toolsEl.EnumerateArray())
+                {
+                    var s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) tools.Add(s);
+                }
+                settings.Privacy.AlwaysConfirmTools = tools;
+            }
+
+            await TogglePrivacyModeAsync(enabled);
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HandlePrivacyModeToggle error.", ex);
+        }
+    }
+
+    private void HandlePrivacyModeQuery()
+    {
+        if (_settingsManager == null) return;
+        var privacy = _settingsManager.Settings.Privacy;
+        _bridge?.SendPrivacyModeStatus(
+            privacy.Enabled,
+            privacy.RequirePasswordToDisable,
+            privacy.AlwaysConfirmTools);
+    }
+
+    // ─── Background Tasks (TASK-0301) ────────────────────────
+
+    private void HandleBackgroundTasksQuery()
+    {
+        if (_backgroundTaskManager == null) return;
+        var tasks = _backgroundTaskManager.GetTasksForFrontend();
+        _bridge?.SendBackgroundTasksUpdate(tasks);
+    }
+
+    /// <summary>
+    /// Handle Toast notification click — activate window and navigate to conversation.
+    /// </summary>
+    private void OnToastActivated(ToastNotificationActivatedEventArgsCompat toastArgs)
+    {
+        try
+        {
+            var args = ToastArguments.Parse(toastArgs.Argument);
+            string? conversationId = null;
+            if (args.Contains("conversationId"))
+                conversationId = args.Get("conversationId");
+
+            LocalLogger.Info($"Toast activated: conversationId={conversationId}");
+
+            Dispatcher.Invoke(() =>
+            {
+                // Restore and activate window
+                if (WindowState == WindowState.Minimized)
+                    WindowState = WindowState.Normal;
+                Show();
+                Activate();
+                Topmost = true;
+                Topmost = false;
+                Focus();
+
+                // Navigate to the conversation if specified
+                if (!string.IsNullOrEmpty(conversationId))
+                {
+                    _bridge?.Send("navigate_to_conversation", new { conversationId });
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("Toast activation handler error.", ex);
+        }
+    }
+
+    private async Task TogglePrivacyModeAsync(bool enabled)
+    {
+        if (_settingsManager == null) return;
+
+        var settings = _settingsManager.Settings;
+        settings.Privacy.Enabled = enabled;
+
+        // Update tray icon
+        if (_notifyIcon != null)
+        {
+            var oldIcon = _notifyIcon.Icon;
+            _notifyIcon.Icon = enabled ? CreatePrivacyTrayIcon() : CreateTrayIcon();
+            _notifyIcon.Text = enabled ? "AIChat [隐私模式]" : "AIChat";
+            oldIcon?.Dispose();
+        }
+
+        // Update tray menu item text
+        if (_privacyMenuItem != null)
+        {
+            _privacyMenuItem.Text = enabled ? "🔴 关闭隐私模式" : "🔒 开启隐私模式";
+        }
+
+        // Update orchestrator privacy settings
+        _orchestrator?.SetPrivacySettings(settings.Privacy);
+
+        // Notify frontend
+        _bridge?.SendPrivacyModeStatus(
+            settings.Privacy.Enabled,
+            settings.Privacy.RequirePasswordToDisable,
+            settings.Privacy.AlwaysConfirmTools);
+
+        // Save settings
+        await _settingsManager.SaveSettingsAsync();
+        LocalLogger.Info($"Privacy mode toggled: enabled={enabled}");
+    }
+
+    private static string ComputeSha256(string input)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var bytes = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexString(bytes).ToLower();
     }
 
     // ─── Auto-Start with Windows ────────────────────────

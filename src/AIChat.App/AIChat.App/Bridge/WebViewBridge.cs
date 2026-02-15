@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
+using AIChat.App.Models;
 using AIChat.App.Services;
 using Microsoft.Web.WebView2.Wpf;
 
@@ -227,6 +229,107 @@ public class WebViewBridge
     public void SendConfigUpdate(object config)
     {
         Send("config_update", config);
+    }
+
+    /// <summary>
+    /// Notify frontend that a global hotkey was triggered.
+    /// </summary>
+    public void SendHotkeyTriggered(string action, string? selectedText = null, string? screenshot = null)
+    {
+        LocalLogger.Info($"WebViewBridge hotkey_triggered action={action}, hasText={selectedText != null}, hasScreenshot={screenshot != null}");
+        Send("hotkey_triggered", new { action, selectedText, screenshot });
+    }
+
+    /// <summary>
+    /// Send clipboard history query result to frontend.
+    /// </summary>
+    public void SendClipboardHistoryResult(List<ClipboardEntry> entries, int total, int page)
+    {
+        LocalLogger.Info($"WebViewBridge clipboard_history_result count={entries.Count}, total={total}, page={page}");
+        Send("clipboard_history_result", new { entries, total, page });
+    }
+
+    /// <summary>
+    /// Notify frontend about a new clipboard entry (real-time push).
+    /// </summary>
+    public void SendClipboardNewEntry(ClipboardEntry entry, string? aiSuggestion = null)
+    {
+        LocalLogger.Debug($"WebViewBridge clipboard_new_entry id={entry.Id}, type={entry.ContentType}, suggestion={aiSuggestion != null}");
+        Send("clipboard_new_entry", new { entry, aiSuggestion });
+    }
+
+    // ─── Memory/Preference Methods (TASK-0202) ────────────────
+
+    /// <summary>
+    /// Send memory/preference query result to frontend.
+    /// </summary>
+    public void SendMemoryResult(List<UserPreference> preferences)
+    {
+        LocalLogger.Info($"WebViewBridge memory_result count={preferences.Count}");
+        Send("memory_result", new { preferences });
+    }
+
+    /// <summary>
+    /// Send memory action result (edit/delete/clear_all) to frontend.
+    /// </summary>
+    public void SendMemoryActionResult(string action, bool success, string? message = null)
+    {
+        LocalLogger.Info($"WebViewBridge memory_action_result action={action}, success={success}");
+        Send("memory_action_result", new { action, success, message });
+    }
+
+    // ─── Operation Log Methods (TASK-0203) ────────────────
+
+    /// <summary>
+    /// Send operation log query result to frontend.
+    /// </summary>
+    public void SendOperationLogResult(List<OperationLog> logs, int total, int page, object stats)
+    {
+        LocalLogger.Info($"WebViewBridge operation_log_result count={logs.Count}, total={total}, page={page}");
+        Send("operation_log_result", new { logs, total, page, stats });
+    }
+
+    /// <summary>
+    /// Send operation log CSV export result to frontend.
+    /// </summary>
+    public void SendOperationLogExportResult(string csv)
+    {
+        LocalLogger.Info($"WebViewBridge operation_log_export_result csvLen={csv.Length}");
+        Send("operation_log_export_result", new { csv });
+    }
+
+    /// <summary>
+    /// Send tool confirmation with impact preview for destructive operations.
+    /// </summary>
+    public void SendToolConfirmWithPreview(string id, string name, string args, string riskLevel, object impactPreview)
+    {
+        var uiArgs = args;
+        if (!string.IsNullOrEmpty(args) && args.Length > MaxToolArgsForUi)
+            uiArgs = args[..MaxToolArgsForUi] + "\n...(truncated)";
+        LocalLogger.Info($"WebViewBridge tool_confirm (with preview) id={id}, name={name}, risk={riskLevel}");
+        Send("tool_confirm", new { id, name, args = uiArgs, riskLevel, impactPreview });
+    }
+
+    // ─── Privacy Mode Methods (TASK-0303) ────────────────
+
+    /// <summary>
+    /// Send privacy mode status to frontend.
+    /// </summary>
+    public void SendPrivacyModeStatus(bool enabled, bool requirePassword, List<string> alwaysConfirmTools)
+    {
+        LocalLogger.Info($"WebViewBridge privacy_mode_status enabled={enabled}");
+        Send("privacy_mode_status", new { enabled, requirePassword, alwaysConfirmTools });
+    }
+
+    // ─── Background Task Methods (TASK-0301) ────────────────
+
+    /// <summary>
+    /// Send background tasks update to frontend (list of all recent tasks).
+    /// </summary>
+    public void SendBackgroundTasksUpdate(List<object> tasks)
+    {
+        LocalLogger.Info($"WebViewBridge background_tasks_update count={tasks.Count}");
+        Send("background_tasks_update", new { tasks });
     }
 }
 

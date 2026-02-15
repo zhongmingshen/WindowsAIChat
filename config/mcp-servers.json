@@ -73,6 +73,14 @@
       "env": {},
       "enabled": true,
       "autoStart": false
+    },
+    "diagnostics": {
+      "description": "故障诊断：引导式Windows故障排查、诊断决策树、事件日志查询（蓝牙/WiFi/音频/打印机/磁盘/更新）",
+      "command": "node",
+      "args": ["src/mcp-diagnostics/dist/index.mjs"],
+      "env": {},
+      "enabled": true,
+      "autoStart": false
     }
   }
 }

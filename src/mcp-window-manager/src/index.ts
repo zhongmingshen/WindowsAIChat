@@ -3140,6 +3140,603 @@ if ($battery) {
   },
 );
 
+// ─── 27. screen_understand ──────────────────────────────────────
+
+server.tool(
+  "screen_understand",
+  "Capture and analyze the current screen or active window to understand its content. Combines screenshot, UI Automation element tree, and optional OCR into a single comprehensive result. Returns a base64 screenshot image (for multimodal AI analysis) along with structured UI element data and OCR text. Use this when the user asks about what's on screen, what a button/dialog means, or needs help understanding a UI. ⚠ Requires user authorization to access screen content.",
+  {
+    target: z
+      .enum(["active_window", "screen", "region"])
+      .optional()
+      .default("active_window")
+      .describe(
+        "What to capture: 'active_window' for the focused window, 'screen' for entire primary screen, 'region' for a custom rectangle.",
+      ),
+    question: z
+      .string()
+      .optional()
+      .describe(
+        "The user's question about the screen content, e.g. 'What does this dialog mean?' or 'What is this button for?'. Included in the result for downstream AI reasoning.",
+      ),
+    regionX: z
+      .number()
+      .optional()
+      .describe(
+        "Region X coordinate in screen pixels (only for target='region')",
+      ),
+    regionY: z
+      .number()
+      .optional()
+      .describe(
+        "Region Y coordinate in screen pixels (only for target='region')",
+      ),
+    regionWidth: z
+      .number()
+      .optional()
+      .describe("Region width in pixels (only for target='region')"),
+    regionHeight: z
+      .number()
+      .optional()
+      .describe("Region height in pixels (only for target='region')"),
+    enableOcr: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe(
+        "Whether to run Tesseract OCR to extract visible text. Set false to skip OCR (faster).",
+      ),
+    enableUia: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe(
+        "Whether to collect UI Automation element tree. Set false to skip UIA inspection.",
+      ),
+    ocrLang: z
+      .string()
+      .optional()
+      .default("chi_sim+eng")
+      .describe("Tesseract language(s) for OCR, e.g. chi_sim+eng"),
+    uiaMaxDepth: z
+      .number()
+      .int()
+      .min(1)
+      .max(8)
+      .optional()
+      .default(3)
+      .describe("Maximum depth of UI element tree, default 3"),
+    uiaMaxElements: z
+      .number()
+      .int()
+      .min(10)
+      .max(300)
+      .optional()
+      .default(100)
+      .describe("Maximum number of UI elements to return, default 100"),
+    monitor: z
+      .number()
+      .optional()
+      .describe(
+        "Monitor index (0-based) for target='screen'. Omit for primary screen.",
+      ),
+  },
+  async ({
+    target,
+    question,
+    regionX,
+    regionY,
+    regionWidth,
+    regionHeight,
+    enableOcr,
+    enableUia,
+    ocrLang,
+    uiaMaxDepth,
+    uiaMaxElements,
+    monitor,
+  }) => {
+    log(
+      "INFO",
+      `screen_understand target=${target} question=${question?.slice(0, 50)} enableOcr=${enableOcr} enableUia=${enableUia}`,
+    );
+
+    let tempDir: string | null = null;
+
+    try {
+      // ── Step 1: Take screenshot ──
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "aichat-su-"));
+      const screenshotPath = path.join(tempDir, "capture.png");
+      const escapedPath = psEscape(screenshotPath);
+
+      let screenshotCmd: string;
+      let windowInfoCmd: string;
+
+      if (target === "region") {
+        if (
+          regionX == null ||
+          regionY == null ||
+          regionWidth == null ||
+          regionHeight == null
+        ) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "Error: target='region' requires regionX, regionY, regionWidth, regionHeight parameters",
+              },
+            ],
+            isError: true,
+          };
+        }
+        screenshotCmd = `
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+$bmp = New-Object System.Drawing.Bitmap(${regionWidth}, ${regionHeight})
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen(${regionX}, ${regionY}, 0, 0, (New-Object System.Drawing.Size(${regionWidth}, ${regionHeight})))
+$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+`;
+        windowInfoCmd = `
+Write-Output "WINDOW_INFO:region|${regionX},${regionY},${regionWidth},${regionHeight}|Region capture|0"
+`;
+      } else if (target === "active_window") {
+        screenshotCmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Drawing;
+using System.Text;
+public class WinCaptureHelper {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")]
+  public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")]
+  public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
+}
+"@
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+$hwnd = [WinCaptureHelper]::GetForegroundWindow()
+$rect = New-Object WinCaptureHelper+RECT
+[WinCaptureHelper]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+$width = $rect.Right - $rect.Left
+$height = $rect.Bottom - $rect.Top
+if ($width -le 0 -or $height -le 0) {
+  Write-Error "Could not get active window dimensions"
+  exit 1
+}
+$bmp = New-Object System.Drawing.Bitmap($width, $height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($width, $height)))
+$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+
+# Get window info
+$titleBuf = New-Object System.Text.StringBuilder 512
+[WinCaptureHelper]::GetWindowText($hwnd, $titleBuf, 512) | Out-Null
+$classBuf = New-Object System.Text.StringBuilder 256
+[WinCaptureHelper]::GetClassName($hwnd, $classBuf, 256) | Out-Null
+$pid = 0
+[WinCaptureHelper]::GetWindowThreadProcessId($hwnd, [ref]$pid) | Out-Null
+$procName = ""
+try { $procName = (Get-Process -Id $pid -ErrorAction SilentlyContinue).ProcessName } catch {}
+`;
+        windowInfoCmd = `
+Write-Output "WINDOW_INFO:$($titleBuf.ToString())|$($rect.Left),$($rect.Top),$($width),$($height)|$procName|$pid|$($classBuf.ToString())"
+`;
+      } else {
+        // full screen
+        const screenSelector =
+          monitor !== undefined
+            ? `$screen = [System.Windows.Forms.Screen]::AllScreens[${monitor}].Bounds`
+            : `$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds`;
+        screenshotCmd = `
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+${screenSelector}
+$bmp = New-Object System.Drawing.Bitmap($screen.Width, $screen.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+`;
+        windowInfoCmd = `
+Write-Output "WINDOW_INFO:Full Screen|$($screen.X),$($screen.Y),$($screen.Width),$($screen.Height)|screen|0"
+`;
+      }
+
+      const captureResult = await executePowerShell(
+        screenshotCmd + windowInfoCmd,
+        DEFAULT_TIMEOUT,
+      );
+      if (captureResult.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error capturing screen: ${captureResult.stderr || "Screenshot failed"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Parse window info
+      const windowInfoLine = captureResult.stdout
+        .split(/\r?\n/)
+        .find((l) => l.startsWith("WINDOW_INFO:"));
+      const windowInfoParts = windowInfoLine
+        ? windowInfoLine.replace("WINDOW_INFO:", "").split("|")
+        : [];
+      const windowInfo = {
+        title: windowInfoParts[0] || "Unknown",
+        bounds: windowInfoParts[1] || "",
+        processName: windowInfoParts[2] || "",
+        pid: parseInt(windowInfoParts[3] || "0", 10),
+        className: windowInfoParts[4] || "",
+      };
+
+      // Read screenshot as base64
+      const imageBuffer = await readFile(screenshotPath);
+      const base64Image = imageBuffer.toString("base64");
+
+      // ── Step 2: UI Automation (parallel with OCR) ──
+      const tasks: Promise<any>[] = [];
+
+      // UIA task
+      let uiaResult: string | null = null as string | null;
+      if (enableUia && target !== "region") {
+        const uiaPidClause =
+          target === "active_window" && windowInfo.pid > 0
+            ? `$proc = Get-Process -Id ${windowInfo.pid} -ErrorAction Stop; $hwnd = $proc.MainWindowHandle`
+            : `$hwnd = [UiaHelper2]::GetForegroundWindow()`;
+
+        const uiaCmd = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaHelper2 {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+}
+"@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+${uiaPidClause}
+if ($hwnd -eq [IntPtr]::Zero) {
+  Write-Output "UIA_ERROR:No valid window handle"
+  exit 0
+}
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$count = 0
+$maxCount = ${uiaMaxElements}
+$maxD = ${uiaMaxDepth}
+
+function Get-UiaTree2 {
+  param($element, $depth)
+  if ($depth -gt $maxD -or $script:count -ge $maxCount) { return $null }
+  $script:count++
+
+  $current = $element.Current
+  $rect = $current.BoundingRectangle
+  $node = [ordered]@{
+    name = $current.Name
+    type = $current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+    automationId = $current.AutomationId
+    isEnabled = $current.IsEnabled
+  }
+  if ($rect.Width -gt 0 -and $rect.Height -gt 0) {
+    $node.bounds = @{
+      x = [int]$rect.X; y = [int]$rect.Y
+      w = [int]$rect.Width; h = [int]$rect.Height
+      cx = [int]($rect.X + $rect.Width / 2)
+      cy = [int]($rect.Y + $rect.Height / 2)
+    }
+  }
+
+  $children = @()
+  $child = $walker.GetFirstChild($element)
+  while ($child -ne $null -and $script:count -lt $maxCount) {
+    $childNode = Get-UiaTree2 -element $child -depth ($depth + 1)
+    if ($childNode) { $children += $childNode }
+    $child = $walker.GetNextSibling($child)
+  }
+  if ($children.Count -gt 0) { $node.children = $children }
+  return $node
+}
+
+$tree = Get-UiaTree2 -element $root -depth 0
+$uiaOutput = @{
+  elements = $script:count
+  truncated = $script:count -ge $maxCount
+  tree = $tree
+} | ConvertTo-Json -Depth 20 -Compress
+Write-Output "UIA_DATA:$uiaOutput"
+`;
+        tasks.push(
+          executePowerShell(uiaCmd, 20_000)
+            .then((r) => {
+              const dataLine = r.stdout
+                .split(/\r?\n/)
+                .find((l: string) => l.startsWith("UIA_DATA:"));
+              if (dataLine) {
+                uiaResult = dataLine.replace("UIA_DATA:", "");
+              } else if (r.stdout.includes("UIA_ERROR:")) {
+                uiaResult = JSON.stringify({ error: r.stdout });
+              }
+            })
+            .catch((e) => {
+              log("WARN", `UIA collection failed: ${e.message}`);
+            }),
+        );
+      }
+
+      // OCR task
+      let ocrText: string | null = null as string | null;
+      let ocrWordCount = 0;
+      if (enableOcr) {
+        tasks.push(
+          runTesseractOcr(screenshotPath, { lang: ocrLang, psm: 6 })
+            .then(({ fullText, words }) => {
+              ocrText = fullText;
+              ocrWordCount = words.length;
+            })
+            .catch((e) => {
+              log("WARN", `OCR failed (non-fatal): ${e.message}`);
+              ocrText = `[OCR unavailable: ${e.message}]`;
+            }),
+        );
+      }
+
+      // Wait for parallel tasks
+      await Promise.all(tasks);
+
+      // ── Step 3: Assemble result ──
+      const contextParts: string[] = [];
+
+      contextParts.push(`## Screen Understanding Result`);
+      contextParts.push(``);
+      contextParts.push(`### Window Info`);
+      contextParts.push(`- Title: ${windowInfo.title}`);
+      contextParts.push(
+        `- Process: ${windowInfo.processName} (PID: ${windowInfo.pid})`,
+      );
+      contextParts.push(`- Class: ${windowInfo.className}`);
+      contextParts.push(`- Bounds: ${windowInfo.bounds}`);
+      contextParts.push(`- Capture Target: ${target}`);
+
+      if (question) {
+        contextParts.push(``);
+        contextParts.push(`### User Question`);
+        contextParts.push(question);
+      }
+
+      if (ocrText !== null) {
+        contextParts.push(``);
+        contextParts.push(`### OCR Extracted Text (${ocrWordCount} words)`);
+        contextParts.push(ocrText.slice(0, 5000));
+        if (ocrText.length > 5000) {
+          contextParts.push(`... (truncated, total ${ocrText.length} chars)`);
+        }
+      }
+
+      if (uiaResult !== null) {
+        contextParts.push(``);
+        contextParts.push(`### UI Automation Element Tree`);
+        // Limit UIA JSON output size
+        const uiaStr =
+          uiaResult.length > 15000
+            ? uiaResult.slice(0, 15000) + "..."
+            : uiaResult;
+        contextParts.push(uiaStr);
+      }
+
+      contextParts.push(``);
+      contextParts.push(`### Instructions for AI`);
+      contextParts.push(
+        `A screenshot image is attached above. Use it together with the OCR text and UI element tree to answer the user's question. ` +
+          `Focus on what is visible on screen. Identify UI elements, dialogs, buttons, text, and images. ` +
+          `If the user asked about a specific element, locate it using both the screenshot and the UI tree data.`,
+      );
+
+      const contentParts: Array<
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      > = [
+        { type: "image" as const, data: base64Image, mimeType: "image/png" },
+        { type: "text" as const, text: contextParts.join("\n") },
+      ];
+
+      return { content: contentParts };
+    } catch (err: any) {
+      log("ERROR", `screen_understand failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  },
+);
+
+// ─── 28. ui_element_at ─────────────────────────────────────────
+
+server.tool(
+  "ui_element_at",
+  "Get detailed UI Automation information about the element at a specific screen coordinate. Returns the element's name, type, value, description, supported patterns, and parent chain. Useful to identify what a specific button, label, or control does.",
+  {
+    x: z.number().describe("Screen X coordinate to inspect"),
+    y: z.number().describe("Screen Y coordinate to inspect"),
+    includeParents: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe(
+        "Whether to include parent element chain for context, default true",
+      ),
+    maxParents: z
+      .number()
+      .int()
+      .min(0)
+      .max(10)
+      .optional()
+      .default(3)
+      .describe("Maximum number of parent elements to include, default 3"),
+  },
+  async ({ x, y, includeParents, maxParents }) => {
+    log("INFO", `ui_element_at x=${x} y=${y} includeParents=${includeParents}`);
+    try {
+      const cmd = `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+try {
+  $point = New-Object System.Windows.Point(${x}, ${y})
+  $element = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+} catch {
+  Write-Error "No UI element found at (${x}, ${y}): $_"
+  exit 1
+}
+
+$c = $element.Current
+$rect = $c.BoundingRectangle
+
+# Get supported patterns and current values
+$patterns = @()
+$valueInfo = @{}
+try {
+  $supported = $element.GetSupportedPatterns()
+  foreach ($p in $supported) {
+    $patternName = $p.ProgrammaticName -replace 'Pattern$', ''
+    $patterns += $patternName
+
+    # Try to get value from common patterns
+    switch ($patternName) {
+      'Value' {
+        try {
+          $vp = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+          $valueInfo.value = $vp.Current.Value
+          $valueInfo.isReadOnly = $vp.Current.IsReadOnly
+        } catch {}
+      }
+      'Toggle' {
+        try {
+          $tp = $element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+          $valueInfo.toggleState = $tp.Current.ToggleState.ToString()
+        } catch {}
+      }
+      'RangeValue' {
+        try {
+          $rp = $element.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+          $valueInfo.rangeValue = $rp.Current.Value
+          $valueInfo.rangeMin = $rp.Current.Minimum
+          $valueInfo.rangeMax = $rp.Current.Maximum
+        } catch {}
+      }
+      'Selection' {
+        try {
+          $sp = $element.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+          $selected = $sp.Current.GetSelection()
+          $valueInfo.selectedItems = @($selected | ForEach-Object { $_.Current.Name })
+        } catch {}
+      }
+    }
+  }
+} catch {}
+
+$result = [ordered]@{
+  name = $c.Name
+  type = $c.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+  automationId = $c.AutomationId
+  className = $c.ClassName
+  isEnabled = $c.IsEnabled
+  isKeyboardFocusable = $c.IsKeyboardFocusable
+  hasKeyboardFocus = $c.HasKeyboardFocus
+  helpText = $c.HelpText
+  itemType = $c.ItemType
+  accessKey = $c.AccessKey
+  acceleratorKey = $c.AcceleratorKey
+  processId = $c.ProcessId
+  bounds = @{
+    x = [int]$rect.X; y = [int]$rect.Y
+    width = [int]$rect.Width; height = [int]$rect.Height
+    centerX = [int]($rect.X + $rect.Width / 2)
+    centerY = [int]($rect.Y + $rect.Height / 2)
+  }
+  patterns = $patterns
+}
+
+if ($valueInfo.Count -gt 0) {
+  $result.currentValues = $valueInfo
+}
+
+# Parent chain
+${
+  includeParents
+    ? `
+$parentChain = @()
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$parent = $walker.GetParent($element)
+$parentCount = 0
+while ($parent -ne $null -and $parentCount -lt ${maxParents}) {
+  $pc = $parent.Current
+  $pr = $pc.BoundingRectangle
+  $parentChain += [ordered]@{
+    name = $pc.Name
+    type = $pc.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+    automationId = $pc.AutomationId
+    bounds = @{ x = [int]$pr.X; y = [int]$pr.Y; w = [int]$pr.Width; h = [int]$pr.Height }
+  }
+  $parent = $walker.GetParent($parent)
+  $parentCount++
+}
+if ($parentChain.Count -gt 0) { $result.parentChain = $parentChain }
+`
+    : ""
+}
+
+$result | ConvertTo-Json -Depth 10 -Compress
+`;
+
+      const result = await executePowerShell(cmd, 15_000);
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Error: ${result.stderr || "Failed to inspect element at coordinates"}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: truncate(result.stdout) }],
+      };
+    } catch (err: any) {
+      log("ERROR", `ui_element_at failed: ${err.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  },
+);
+
 // ─── Start server ──────────────────────────────────────────────
 
 async function main() {

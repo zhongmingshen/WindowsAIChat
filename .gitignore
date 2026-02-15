@@ -44,6 +44,11 @@ Desktop.ini
 *.temp
 
 # =========================
+# Playwright browsers (very large binaries)
+# =========================
+**/.pw-browsers/
+
+# =========================
 # Runtime files
 # =========================
 logs/

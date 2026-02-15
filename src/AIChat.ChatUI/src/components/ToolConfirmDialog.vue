@@ -11,6 +11,23 @@
                         <span class="label">工具</span>
                         <code>{{ request.name }}</code>
                     </div>
+                    <div v-if="request.impactPreview" class="confirm-preview">
+                        <span class="label">影响预览</span>
+                        <div class="preview-content">
+                            <div v-if="request.impactPreview.description" class="preview-desc">{{
+                                request.impactPreview.description }}</div>
+                            <ul v-if="request.impactPreview.items?.length" class="preview-list">
+                                <li v-for="(item, idx) in request.impactPreview.items" :key="idx" class="preview-item">
+                                    <span class="preview-name">{{ item.name || '-' }}</span>
+                                    <span v-if="item.path" class="preview-path">{{ item.path }}</span>
+                                    <span v-if="item.size || item.modified" class="preview-meta">
+                                        {{ item.size || '-' }}
+                                        <template v-if="item.modified"> · {{ item.modified }}</template>
+                                    </span>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
                     <div class="confirm-args">
                         <span class="label">参数</span>
                         <pre class="args-pre">{{ formattedArgs }}</pre>
@@ -197,6 +214,48 @@ function onDeny() {
 .confirm-args {
     display: flex;
     gap: var(--space-2, 8px);
+}
+
+.confirm-preview {
+    display: flex;
+    gap: var(--space-2, 8px);
+    margin-bottom: var(--space-2, 8px);
+}
+
+.preview-content {
+    flex: 1;
+    background: var(--surface-secondary);
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius-sm, 4px);
+    padding: var(--space-2, 8px);
+}
+
+.preview-desc {
+    font-size: var(--font-size-xs, 12px);
+    color: var(--text-primary);
+    margin-bottom: var(--space-1, 4px);
+}
+
+.preview-list {
+    margin: 0;
+    padding-left: 16px;
+}
+
+.preview-item {
+    font-size: var(--font-size-xs, 12px);
+    color: var(--text-secondary);
+    margin: 2px 0;
+}
+
+.preview-name {
+    color: var(--text-primary);
+    font-weight: 500;
+}
+
+.preview-path,
+.preview-meta {
+    display: block;
+    word-break: break-all;
 }
 
 .args-pre {

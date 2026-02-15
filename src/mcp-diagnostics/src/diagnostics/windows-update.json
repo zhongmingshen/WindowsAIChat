@@ -1,0 +1,63 @@
+{
+  "category": "windows_update",
+  "name": "Windows 更新问题",
+  "description": "诊断 Windows 更新失败、卡住或无法检查更新",
+  "common_symptoms": [
+    "更新失败",
+    "无法检查更新",
+    "更新卡住了",
+    "更新后蓝屏",
+    "更新一直在转",
+    "安装更新失败"
+  ],
+  "diagnosis_guide": [
+    {
+      "step": 1,
+      "title": "询问用户基本情况",
+      "questions": [
+        "是更新下载失败还是安装失败？",
+        "有没有错误代码？",
+        "卡了多久了？",
+        "C盘空间是否充足？"
+      ],
+      "purpose": "定位是网络问题、空间问题还是组件损坏"
+    },
+    {
+      "step": 2,
+      "title": "检查更新相关服务",
+      "check_command": "Get-Service wuauserv, bits, CryptSvc, msiserver | Select-Object Name, DisplayName, Status, StartType | ConvertTo-Json",
+      "expected": "wuauserv(Windows Update) 和 bits(BITS) 应为 Running 或可启动",
+      "fix_if_abnormal": {
+        "command": "Start-Service bits; Start-Service wuauserv; Start-Service CryptSvc",
+        "requireAdmin": true,
+        "description": "启动 Windows Update 相关服务"
+      }
+    },
+    {
+      "step": 3,
+      "title": "检查最近更新历史",
+      "check_command": "try { $s = New-Object -ComObject Microsoft.Update.Session; $h = $s.CreateUpdateSearcher().QueryHistory(0,10); $h | ForEach-Object { @{ Date=$_.Date.ToString('yyyy-MM-dd HH:mm'); Title=$_.Title; Result=switch($_.ResultCode){0{'未开始'}1{'进行中'}2{'成功'}3{'需重启'}4{'失败'}5{'中止'}default{'未知'}} } } | ConvertTo-Json -Depth 3 } catch { @{Error=$_.Exception.Message} | ConvertTo-Json }",
+      "expected": "最近更新不应有大量失败"
+    },
+    {
+      "step": 4,
+      "title": "检查待安装的更新",
+      "check_command": "try { $s = New-Object -ComObject Microsoft.Update.Session; $r = $s.CreateUpdateSearcher().Search('IsInstalled=0'); @{ PendingCount=$r.Updates.Count; Updates=($r.Updates | Select-Object -First 5 | ForEach-Object { @{Title=$_.Title; IsDownloaded=$_.IsDownloaded} }) } | ConvertTo-Json -Depth 3 } catch { @{Error=$_.Exception.Message} | ConvertTo-Json }",
+      "expected": "能正常查询到待安装更新"
+    },
+    {
+      "step": 5,
+      "title": "查看更新相关事件日志",
+      "check_command": "eventlog_query(logName='System', source='Microsoft-Windows-WindowsUpdateClient', level='Error', hours=72)",
+      "purpose": "获取更新失败的详细错误信息"
+    }
+  ],
+  "common_fixes": [
+    "运行 Windows 更新疑难解答：设置→更新和安全→疑难解答→Windows 更新",
+    "重启更新服务：Restart-Service wuauserv (需管理员)",
+    "重置更新组件(需管理员)：net stop wuauserv; net stop bits; ren C:\\Windows\\SoftwareDistribution SoftwareDistribution.old; ren C:\\Windows\\System32\\catroot2 catroot2.old; net start wuauserv; net start bits",
+    "确保 C 盘有足够空间(至少 10GB 剩余)",
+    "修复系统组件：DISM /Online /Cleanup-Image /RestoreHealth (需管理员)",
+    "手动触发更新扫描：UsoClient StartScan"
+  ]
+}
