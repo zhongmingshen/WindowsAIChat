@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using AIChat.App.AppBar;
 using AIChat.App.Bridge;
@@ -34,6 +35,12 @@ public partial class MainWindow : Window
     private ClipboardMonitorService? _clipboardMonitor;
     private MemoryService? _memoryService;
     private BackgroundTaskManager? _backgroundTaskManager;
+    private WorkflowManager? _workflowManager;
+    private WorkflowRecorder? _workflowRecorder;
+    private WorkflowPlayer? _workflowPlayer;
+    private WorkflowMiniControlWindow? _workflowMiniControlWindow;
+    private DispatcherTimer? _workflowMiniKeepAliveTimer;
+    private bool _workflowUiHiddenByAutomation;
     private string _currentMode = "appbar";
     private bool _isShuttingDown;
     private bool _reallyClosing;
@@ -179,9 +186,6 @@ public partial class MainWindow : Window
                 LocalLogger.Info("Created fresh conversation for new session to avoid implicit history context.");
             }
 
-            // Initialize AI provider + orchestrator
-            RebuildOrchestratorFromSettings();
-
             // Send initial config to frontend
             _bridge.SendConfigUpdate(BuildFrontendConfig());
             HandleGetConversations();
@@ -204,6 +208,35 @@ public partial class MainWindow : Window
             // Register Toast activation handler
             ToastNotificationManagerCompat.OnActivated += OnToastActivated;
             LocalLogger.Info("Toast activation handler registered.");
+
+            // ─── Workflow Engine (TASK-0401) ────────────────────────
+            _workflowManager = new WorkflowManager();
+            _workflowRecorder = new WorkflowRecorder();
+            _workflowPlayer = new WorkflowPlayer();
+            _workflowRecorder.RecordingStateChanged += (recording) =>
+            {
+                _bridge?.Send("workflow_recording_status", new { recording, steps = _workflowRecorder.CurrentStepCount });
+            };
+            _workflowRecorder.StepRecorded += (count) =>
+            {
+                _bridge?.Send("workflow_recording_status", new { recording = true, steps = count });
+            };
+            _workflowPlayer.PlaybackStateChanged += (playing) =>
+            {
+                _bridge?.Send("workflow_play_status", new { playing, progress = 0, total = 0 });
+            };
+            _workflowPlayer.PlaybackProgress += (current, total) =>
+            {
+                _bridge?.Send("workflow_play_status", new { playing = true, progress = current, total });
+            };
+            _workflowPlayer.PlaybackError += (error) =>
+            {
+                _bridge?.Send("workflow_play_status", new { playing = false, error });
+            };
+            LocalLogger.Info("Workflow engine initialized.");
+
+            // Initialize AI provider + orchestrator after dependent services are ready
+            RebuildOrchestratorFromSettings();
 
             // ─── Clipboard Monitor ────────────────────────
             InitializeClipboardMonitor();
@@ -358,6 +391,39 @@ public partial class MainWindow : Window
 
                 case "background_tasks_query":
                     HandleBackgroundTasksQuery();
+                    break;
+
+                // ─── Workflow messages (TASK-0401) ────────────────────────
+                case "workflow_list_query":
+                    await HandleWorkflowListQuery();
+                    break;
+
+                case "workflow_start_recording":
+                    HandleWorkflowStartRecording();
+                    break;
+
+                case "workflow_stop_recording":
+                    await HandleWorkflowStopRecording(e.Payload);
+                    break;
+
+                case "workflow_preview_query":
+                    await HandleWorkflowPreviewQuery(e.Payload);
+                    break;
+
+                case "workflow_play":
+                    await HandleWorkflowPlay(e.Payload);
+                    break;
+
+                case "workflow_cancel_play":
+                    HandleWorkflowCancelPlay();
+                    break;
+
+                case "workflow_delete":
+                    await HandleWorkflowDelete(e.Payload);
+                    break;
+
+                case "workflow_rename":
+                    await HandleWorkflowRename(e.Payload);
                     break;
 
                 default:
@@ -705,7 +771,9 @@ public partial class MainWindow : Window
             _settingsManager.Settings.AI.MaxToolCallRounds,
             _memoryService,
             _databaseService,
-            _backgroundTaskManager);
+            _backgroundTaskManager,
+            _workflowManager,
+            _workflowPlayer);
 
         // Sync privacy settings to orchestrator (TASK-0303)
         _orchestrator.SetPrivacySettings(_settingsManager.Settings.Privacy);
@@ -1362,6 +1430,9 @@ public partial class MainWindow : Window
             _notifyIcon?.Dispose();
             _notifyIcon = null;
 
+            _workflowMiniControlWindow?.Close();
+            _workflowMiniControlWindow = null;
+
             _hotkeyManager?.Dispose();
             _hotkeyManager = null;
 
@@ -2001,6 +2072,361 @@ public partial class MainWindow : Window
 
             HandleGetMcpStatus();
         }
+    }
+
+    // ─── Workflow Handlers (TASK-0401) ─────────────────────────────
+
+    private async Task HandleWorkflowListQuery()
+    {
+        if (_workflowManager == null) return;
+        var workflows = await _workflowManager.ListAsync();
+        var items = workflows.Select(w => new
+        {
+            id = w.Id,
+            name = w.Name,
+            description = w.Description,
+            stepCount = w.Steps.Count,
+            createdAt = w.CreatedAt.ToString("o"),
+            lastRunAt = w.LastRunAt?.ToString("o"),
+            runCount = w.RunCount
+        }).ToList();
+        _bridge?.Send("workflow_list_result", new { workflows = items });
+    }
+
+    private void HandleWorkflowStartRecording()
+    {
+        if (_workflowRecorder == null) return;
+        if (_workflowRecorder.IsRecording)
+        {
+            _bridge?.SendError("已在录制中");
+            return;
+        }
+
+        _workflowRecorder.StartRecording();
+
+        Dispatcher.Invoke(() =>
+        {
+            HideMainForWorkflowAutomation();
+        });
+    }
+
+    private async Task HandleWorkflowStopRecording(object? payload)
+    {
+        if (_workflowRecorder == null || _workflowManager == null) return;
+        if (!_workflowRecorder.IsRecording)
+        {
+            _bridge?.SendError("当前未在录制");
+            return;
+        }
+
+        var json = JsonSerializer.Serialize(payload ?? new { });
+        var data = JsonSerializer.Deserialize<JsonElement>(json);
+        var name = data.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "未命名工作流" : "未命名工作流";
+        var description = data.TryGetProperty("description", out var descEl) ? descEl.GetString() ?? "" : "";
+
+        var workflow = _workflowRecorder.StopRecording(name, description);
+        await _workflowManager.SaveAsync(workflow);
+
+        _bridge?.Send("workflow_stop_recording_result", new
+        {
+            success = true,
+            id = workflow.Id,
+            name = workflow.Name,
+            stepCount = workflow.Steps.Count
+        });
+
+        // 刷新列表
+        await HandleWorkflowListQuery();
+
+        Dispatcher.Invoke(() =>
+        {
+            RestoreMainAfterWorkflowAutomation();
+        });
+    }
+
+    private async Task HandleWorkflowPlay(object? payload)
+    {
+        if (_workflowManager == null || _workflowPlayer == null) return;
+
+        if (_workflowPlayer.IsPlaying)
+        {
+            _bridge?.SendError("已有工作流正在回放中");
+            return;
+        }
+
+        var json = JsonSerializer.Serialize(payload ?? new { });
+        var data = JsonSerializer.Deserialize<JsonElement>(json);
+        var id = data.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+
+        if (string.IsNullOrEmpty(id))
+        {
+            _bridge?.SendError("缺少工作流 ID");
+            return;
+        }
+
+        var workflow = await _workflowManager.LoadAsync(id);
+        if (workflow == null)
+        {
+            _bridge?.SendError($"工作流未找到: {id}");
+            return;
+        }
+
+        // 回放前隐藏 AIChat 并释放右侧占位，避免遮挡与保留空白区域
+        Dispatcher.Invoke(() =>
+        {
+            HideMainForWorkflowAutomation();
+        });
+
+        // 等待窗口隐藏与布局刷新
+        await Task.Delay(500);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _workflowPlayer.PlayAsync(workflow);
+                await _workflowManager.RecordRunAsync(id);
+
+                Dispatcher.Invoke(() =>
+                {
+                    RestoreMainAfterWorkflowAutomation();
+                });
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.Error($"Workflow playback failed: id={id}", ex);
+                Dispatcher.Invoke(() =>
+                {
+                    RestoreMainAfterWorkflowAutomation();
+                });
+            }
+        });
+    }
+
+    private async Task HandleWorkflowPreviewQuery(object? payload)
+    {
+        if (_workflowManager == null) return;
+
+        var json = JsonSerializer.Serialize(payload ?? new { });
+        var data = JsonSerializer.Deserialize<JsonElement>(json);
+        var id = data.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+
+        if (string.IsNullOrEmpty(id))
+        {
+            _bridge?.SendError("缺少工作流 ID");
+            return;
+        }
+
+        var workflow = await _workflowManager.LoadAsync(id);
+        if (workflow == null)
+        {
+            _bridge?.SendError($"工作流未找到: {id}");
+            return;
+        }
+
+        var previewSteps = workflow.Steps
+            .Take(30)
+            .Select((step, index) => new
+            {
+                index = index + 1,
+                type = step.Type,
+                delayMs = step.DelayMs,
+                summary = SummarizeWorkflowStep(step)
+            })
+            .ToList();
+
+        _bridge?.Send("workflow_preview_result", new
+        {
+            preview = new
+            {
+                id = workflow.Id,
+                name = workflow.Name,
+                description = workflow.Description,
+                stepCount = workflow.Steps.Count,
+                shownStepCount = previewSteps.Count,
+                truncated = workflow.Steps.Count > previewSteps.Count,
+                steps = previewSteps
+            }
+        });
+    }
+
+    private static string SummarizeWorkflowStep(WorkflowStep step)
+    {
+        return step.Type switch
+        {
+            "mouse_click" => $"鼠标点击 ({step.X?.ToString() ?? "?"}, {step.Y?.ToString() ?? "?"}) {step.Button ?? "left"}",
+            "mouse_dblclick" => $"鼠标双击 ({step.X?.ToString() ?? "?"}, {step.Y?.ToString() ?? "?"}) {step.Button ?? "left"}",
+            "key_press" => $"按键 {step.Key ?? "<unknown>"}",
+            "key_combo" => $"组合键 {(string.IsNullOrWhiteSpace(step.Modifiers) ? "" : step.Modifiers + "+")}{step.Key ?? "<unknown>"}",
+            "text_input" => $"输入文本: {TruncatePreview(step.Text, 40)}",
+            "wait_window" => $"等待窗口: {step.WaitCondition ?? "<unknown>"}",
+            "wait_element" => $"等待元素: {step.WaitCondition ?? step.UiaElementId ?? "<unknown>"}",
+            "delay" => $"等待 {step.DelayMs}ms",
+            _ => step.Type
+        };
+    }
+
+    private static string TruncatePreview(string? text, int maxLen)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return text.Length <= maxLen ? text : text[..maxLen] + "…";
+    }
+
+    private void HandleWorkflowCancelPlay()
+    {
+        _workflowPlayer?.CancelPlayback();
+        Dispatcher.Invoke(() =>
+        {
+            RestoreMainAfterWorkflowAutomation();
+        });
+    }
+
+    private void HideMainForWorkflowAutomation()
+    {
+        if (_workflowUiHiddenByAutomation) return;
+
+        HideToTray();
+        _workflowUiHiddenByAutomation = true;
+        ShowWorkflowMiniControl();
+        EnsureWorkflowMiniKeepAlive();
+    }
+
+    private void RestoreMainAfterWorkflowAutomation()
+    {
+        StopWorkflowMiniKeepAlive();
+        HideWorkflowMiniControl();
+
+        if (_workflowUiHiddenByAutomation)
+        {
+            _workflowUiHiddenByAutomation = false;
+            ShowFromTray();
+        }
+    }
+
+    private void ShowWorkflowMiniControl()
+    {
+        if (_workflowMiniControlWindow == null)
+        {
+            _workflowMiniControlWindow = new WorkflowMiniControlWindow();
+            _workflowMiniControlWindow.StopRequested += () =>
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    if (_workflowPlayer?.IsPlaying == true)
+                    {
+                        _workflowPlayer.CancelPlayback();
+                    }
+
+                    RestoreMainAfterWorkflowAutomation();
+
+                    if (_workflowRecorder?.IsRecording == true)
+                    {
+                        _bridge?.Send("show_workflow_panel", null);
+                    }
+                });
+            };
+        }
+
+        _workflowMiniControlWindow.UpdateState(
+            _workflowRecorder?.IsRecording == true,
+            _workflowPlayer?.IsPlaying == true);
+
+        if (!_workflowMiniControlWindow.IsVisible)
+        {
+            _workflowMiniControlWindow.Show();
+        }
+
+        _workflowMiniControlWindow.WindowState = WindowState.Normal;
+        _workflowMiniControlWindow.Topmost = true;
+        _workflowMiniControlWindow.Reposition();
+
+        LocalLogger.Info($"Workflow mini control visible={_workflowMiniControlWindow.IsVisible}, left={_workflowMiniControlWindow.Left}, top={_workflowMiniControlWindow.Top}, width={_workflowMiniControlWindow.Width}, height={_workflowMiniControlWindow.Height}");
+        LocalLogger.Info("Workflow mini control shown and repositioned.");
+    }
+
+    private void HideWorkflowMiniControl()
+    {
+        if (_workflowMiniControlWindow != null)
+        {
+            _workflowMiniControlWindow.Hide();
+        }
+    }
+
+    private void EnsureWorkflowMiniKeepAlive()
+    {
+        if (_workflowMiniKeepAliveTimer == null)
+        {
+            _workflowMiniKeepAliveTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(1)
+            };
+            _workflowMiniKeepAliveTimer.Tick += (_, _) =>
+            {
+                if (!_workflowUiHiddenByAutomation)
+                {
+                    return;
+                }
+
+                if (_workflowRecorder?.IsRecording == true || _workflowPlayer?.IsPlaying == true)
+                {
+                    ShowWorkflowMiniControl();
+                }
+            };
+        }
+
+        if (!_workflowMiniKeepAliveTimer.IsEnabled)
+        {
+            _workflowMiniKeepAliveTimer.Start();
+        }
+    }
+
+    private void StopWorkflowMiniKeepAlive()
+    {
+        if (_workflowMiniKeepAliveTimer?.IsEnabled == true)
+        {
+            _workflowMiniKeepAliveTimer.Stop();
+        }
+    }
+
+    private async Task HandleWorkflowDelete(object? payload)
+    {
+        if (_workflowManager == null) return;
+
+        var json = JsonSerializer.Serialize(payload ?? new { });
+        var data = JsonSerializer.Deserialize<JsonElement>(json);
+        var id = data.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+
+        if (string.IsNullOrEmpty(id))
+        {
+            _bridge?.SendError("缺少工作流 ID");
+            return;
+        }
+
+        var deleted = _workflowManager.Delete(id);
+        _bridge?.Send("workflow_delete_result", new { success = deleted, id });
+
+        if (deleted) await HandleWorkflowListQuery();
+    }
+
+    private async Task HandleWorkflowRename(object? payload)
+    {
+        if (_workflowManager == null) return;
+
+        var json = JsonSerializer.Serialize(payload ?? new { });
+        var data = JsonSerializer.Deserialize<JsonElement>(json);
+        var id = data.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+        var newName = data.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+
+        if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(newName))
+        {
+            _bridge?.SendError("缺少工作流 ID 或名称");
+            return;
+        }
+
+        var success = await _workflowManager.RenameAsync(id, newName);
+        _bridge?.Send("workflow_rename_result", new { success, id, name = newName });
+
+        if (success) await HandleWorkflowListQuery();
     }
 
     private string GetFallbackHtml()

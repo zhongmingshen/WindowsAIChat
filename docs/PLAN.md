@@ -597,7 +597,7 @@ d:\Projects\AIChat\
 
 - `docker-compose.yml`：基于 `searxng/searxng:latest`
 - `settings.yml`：启用 JSON 格式输出、配置 Google/Bing/DuckDuckGo 引擎
-- 暴露端口 `8888`
+- 暴露端口 `10280`
 
 ---
 
@@ -628,7 +628,7 @@ d:\Projects\AIChat\
     "startMinimized": false
   },
   "searxng": {
-    "url": "http://localhost:8888",
+    "url": "http://localhost:10280",
     "autoStartDocker": true
   }
 }
@@ -665,7 +665,7 @@ d:\Projects\AIChat\
       "description": "Web 搜索和网页内容获取",
       "command": "node",
       "args": ["src/mcp-servers/mcp-web-search/dist/index.js"],
-      "env": { "SEARXNG_URL": "http://localhost:8888" },
+      "env": { "SEARXNG_URL": "http://localhost:10280" },
       "enabled": true
     }
   ]

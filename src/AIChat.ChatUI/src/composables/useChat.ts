@@ -35,7 +35,7 @@ export function useChat() {
     sidebarWidth: 400,
     startWithWindows: false,
     startMinimized: false,
-    searxngUrl: "http://localhost:8888",
+    searxngUrl: "http://localhost:10280",
     searxngAutoStartDocker: true,
     hotkeySettings: {
       enabled: true,

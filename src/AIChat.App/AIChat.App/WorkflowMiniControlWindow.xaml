@@ -1,0 +1,111 @@
+<Window x:Class="AIChat.App.WorkflowMiniControlWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WorkflowControl"
+        Width="136"
+        Height="52"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        ShowActivated="False"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Loaded="Window_Loaded"
+        SourceInitialized="Window_SourceInitialized">
+    <Window.Resources>
+        <SolidColorBrush x:Key="SurfaceBrush"
+                         Color="#F00F172A"/>
+        <SolidColorBrush x:Key="BorderBrushToken"
+                         Color="#FF334155"/>
+        <SolidColorBrush x:Key="StopBgBrush"
+                         Color="#FFEF4444"/>
+        <SolidColorBrush x:Key="StopBgHoverBrush"
+                         Color="#FFDC2626"/>
+        <SolidColorBrush x:Key="StopBgActiveBrush"
+                         Color="#FFB91C1C"/>
+        <SolidColorBrush x:Key="StopBorderBrush"
+                         Color="#FFFCA5A5"/>
+        <Style x:Key="SwissStopButton"
+               TargetType="Button">
+            <Setter Property="Background"
+                    Value="{StaticResource StopBgBrush}"/>
+            <Setter Property="Foreground"
+                    Value="#FFF8FAFC"/>
+            <Setter Property="BorderBrush"
+                    Value="{StaticResource StopBorderBrush}"/>
+            <Setter Property="BorderThickness"
+                    Value="1"/>
+            <Setter Property="Cursor"
+                    Value="Hand"/>
+            <Setter Property="Height"
+                    Value="36"/>
+            <Setter Property="FontSize"
+                    Value="13"/>
+            <Setter Property="FontWeight"
+                    Value="SemiBold"/>
+            <Setter Property="Padding"
+                    Value="12,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver"
+                                     Value="True">
+                                <Setter Property="Background"
+                                        Value="{StaticResource StopBgHoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed"
+                                     Value="True">
+                                <Setter Property="Background"
+                                        Value="{StaticResource StopBgActiveBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused"
+                                     Value="True">
+                                <Setter TargetName="ButtonBorder"
+                                        Property="BorderBrush"
+                                        Value="#FF38BDF8"/>
+                                <Setter TargetName="ButtonBorder"
+                                        Property="BorderThickness"
+                                        Value="2"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled"
+                                     Value="False">
+                                <Setter Property="Opacity"
+                                        Value="0.55"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border CornerRadius="8"
+            Background="{StaticResource SurfaceBrush}"
+            BorderBrush="{StaticResource BorderBrushToken}"
+            BorderThickness="1"
+            Padding="8"
+            SnapsToDevicePixels="True">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="12"
+                              ShadowDepth="0"
+                              Opacity="0.35"
+                              Color="#CC000000"/>
+        </Border.Effect>
+        <Button x:Name="StopButton"
+                Content="停止"
+                Click="StopButton_Click"
+                Style="{StaticResource SwissStopButton}"/>
+    </Border>
+</Window>

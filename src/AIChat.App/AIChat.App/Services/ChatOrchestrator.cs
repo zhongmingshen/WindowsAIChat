@@ -36,6 +36,8 @@ public class ChatOrchestrator
     private readonly MemoryService? _memoryService;
     private readonly DatabaseService? _databaseService;
     private readonly BackgroundTaskManager? _taskManager;
+    private readonly WorkflowManager? _workflowManager;
+    private readonly WorkflowPlayer? _workflowPlayer;
     private CancellationTokenSource? _currentCts;
     private bool _forceOfficeRouting;
     private HashSet<string> _temporaryToolBlocklist = new(StringComparer.OrdinalIgnoreCase);
@@ -68,6 +70,12 @@ public class ChatOrchestrator
     private static readonly HashSet<string> BuiltinMemoryTools = new(StringComparer.OrdinalIgnoreCase)
     {
         "memory_save", "memory_query", "memory_delete"
+    };
+
+    /// <summary>内置工作流工具名称集合 (TASK-0401)</summary>
+    private static readonly HashSet<string> BuiltinWorkflowTools = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "workflow_list", "workflow_run", "workflow_delete"
     };
 
     /// <summary>获取工具的风险等级（考虑隐私模式）</summary>
@@ -123,7 +131,9 @@ public class ChatOrchestrator
         int maxToolRounds = 40,
         MemoryService? memoryService = null,
         DatabaseService? databaseService = null,
-        BackgroundTaskManager? taskManager = null)
+        BackgroundTaskManager? taskManager = null,
+        WorkflowManager? workflowManager = null,
+        WorkflowPlayer? workflowPlayer = null)
     {
         _aiProvider = aiProvider;
         _mcpManager = mcpManager;
@@ -133,6 +143,8 @@ public class ChatOrchestrator
         _memoryService = memoryService;
         _databaseService = databaseService;
         _taskManager = taskManager;
+        _workflowManager = workflowManager;
+        _workflowPlayer = workflowPlayer;
     }
 
     /// <summary>
@@ -346,6 +358,34 @@ public class ChatOrchestrator
                             {
                                 Role = "tool",
                                 Content = memResult,
+                                ToolCallId = tc.Id
+                            });
+                        }
+                        // ─── 内置工作流工具 (TASK-0401) ────
+                        else if (BuiltinWorkflowTools.Contains(tc.Function.Name) && _workflowManager != null)
+                        {
+                            LocalLogger.Info($"Executing builtin workflow tool id={tc.Id}, name={tc.Function.Name}");
+                            _bridge.SendToolStart(tc.Id, tc.Function.Name, tc.Function.Arguments);
+
+                            string wfResult;
+                            bool wfIsError = false;
+                            try
+                            {
+                                wfResult = await HandleBuiltinWorkflowToolAsync(tc.Function.Name, tc.Function.Arguments);
+                            }
+                            catch (Exception ex)
+                            {
+                                wfResult = $"Error: {ex.Message}";
+                                wfIsError = true;
+                                LocalLogger.Error($"Builtin workflow tool failed: {tc.Function.Name}", ex);
+                            }
+
+                            _bridge.SendToolResult(tc.Id, wfResult, wfIsError);
+                            UpdateToolCallStatus(assistantMsg, tc.Id, wfResult, wfIsError);
+                            _conversationManager.AddMessage(new ChatMessage
+                            {
+                                Role = "tool",
+                                Content = wfResult,
                                 ToolCallId = tc.Id
                             });
                         }
@@ -719,6 +759,64 @@ public class ChatOrchestrator
                             key = new { type = "string", description = "要删除的偏好键名" }
                         },
                         required = new[] { "key" }
+                    }
+                }
+            });
+        }
+
+        // ─── 内置工作流工具 (TASK-0401) ────────
+        if (_workflowManager != null)
+        {
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "workflow_list",
+                    Description = "列出用户保存的所有自动化工作流。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new { },
+                        required = Array.Empty<string>()
+                    }
+                }
+            });
+
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "workflow_run",
+                    Description = "运行指定的自动化工作流。会自动最小化 AIChat 窗口然后重放录制的鼠标键盘操作。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            name = new { type = "string", description = "工作流名称" }
+                        },
+                        required = new[] { "name" }
+                    }
+                }
+            });
+
+            tools.Add(new ProviderTool
+            {
+                Type = "function",
+                Function = new ProviderFunction
+                {
+                    Name = "workflow_delete",
+                    Description = "删除指定的自动化工作流。",
+                    Parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            name = new { type = "string", description = "工作流名称" }
+                        },
+                        required = new[] { "name" }
                     }
                 }
             });
@@ -1609,5 +1707,65 @@ public class ChatOrchestrator
         if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
         if (bytes < 1024 * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
         return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
+    }
+
+    // ─── 内置工作流工具处理 (TASK-0401) ────────────────────────
+
+    /// <summary>处理内置工作流工具调用（不经过 MCP）</summary>
+    private async Task<string> HandleBuiltinWorkflowToolAsync(string toolName, string arguments)
+    {
+        var args = JsonDocument.Parse(arguments ?? "{}").RootElement;
+
+        switch (toolName.ToLowerInvariant())
+        {
+            case "workflow_list":
+                {
+                    var workflows = await _workflowManager!.ListAsync();
+                    if (workflows.Count == 0) return "当前没有保存任何工作流。";
+                    var sb = new StringBuilder();
+                    sb.AppendLine($"共 {workflows.Count} 个工作流：");
+                    foreach (var wf in workflows)
+                    {
+                        sb.AppendLine($"- {wf.Name} ({wf.Steps.Count} 步, 运行 {wf.RunCount} 次, 创建于 {wf.CreatedAt:yyyy-MM-dd HH:mm})");
+                    }
+                    return sb.ToString();
+                }
+
+            case "workflow_run":
+                {
+                    var name = args.GetProperty("name").GetString()!;
+                    var wf = await _workflowManager!.FindByNameAsync(name);
+                    if (wf == null) return $"Error: 未找到名为 \"{name}\" 的工作流。";
+
+                    if (_workflowPlayer == null) return "Error: 工作流回放引擎未初始化。";
+                    if (_workflowPlayer.IsPlaying) return "Error: 已有工作流正在回放中，请等待完成。";
+
+                    // 在后台线程执行回放（不阻塞 AI 调用链）
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await _workflowPlayer.PlayAsync(wf);
+                            await _workflowManager!.RecordRunAsync(wf.Id);
+                        }
+                        catch (Exception ex)
+                        {
+                            LocalLogger.Error($"Workflow playback failed via AI: name={name}", ex);
+                        }
+                    });
+
+                    return $"已开始运行工作流 \"{name}\"（{wf.Steps.Count} 步）。回放在后台执行。";
+                }
+
+            case "workflow_delete":
+                {
+                    var name = args.GetProperty("name").GetString()!;
+                    var deleted = await _workflowManager!.DeleteByNameAsync(name);
+                    return deleted ? $"已删除工作流 \"{name}\"。" : $"Error: 未找到名为 \"{name}\" 的工作流。";
+                }
+
+            default:
+                return $"Error: 未知的内置工具 {toolName}";
+        }
     }
 }

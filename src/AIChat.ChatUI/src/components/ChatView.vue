@@ -74,6 +74,16 @@
             @close="showMemoryPanel = false" @edit="onMemoryEdit" @delete="onMemoryDelete"
             @clear-all="onMemoryClearAll" />
 
+        <!-- Workflow panel overlay (TASK-0401) -->
+        <WorkflowPanel :visible="showWorkflowPanel" :workflows="workflowList" :loading="workflowLoading"
+            :recording="workflowRecording" :recordingSteps="workflowRecordingSteps" :playing="workflowPlaying"
+            :playProgress="workflowPlayProgress" :playTotal="workflowPlayTotal" :playError="workflowPlayError"
+            :preview="workflowPreview" :previewLoading="workflowPreviewLoading" @close="showWorkflowPanel = false"
+            @start-recording="onWorkflowStartRecording" @stop-recording="onWorkflowStopRecording"
+            @request-preview="onWorkflowRequestPreview" @confirm-play="onWorkflowConfirmPlay"
+            @cancel-preview="onWorkflowCancelPreview" @cancel-play="onWorkflowCancelPlay" @delete="onWorkflowDelete"
+            @rename="onWorkflowRename" />
+
         <!-- Tool confirmation dialog -->
         <ToolConfirmDialog :request="pendingConfirmation" @respond="respondToolConfirm" />
 
@@ -83,6 +93,7 @@
                 <button class="toggle-btn" @click="showLogPanel = true" title="操作日志">📜</button>
                 <button class="toggle-btn" @click="showMemoryPanel = true; loadMemoryPreferences()"
                     title="AI 记忆">🧠</button>
+                <button class="toggle-btn" @click="openWorkflowPanel()" title="工作流">🔄</button>
             </div>
             <BackgroundTaskBadge :tasks="backgroundTasks" />
             <div class="token-indicator" :title="sessionTokenUsageText">
@@ -105,7 +116,8 @@ import ClipboardHistoryPanel from './ClipboardHistoryPanel.vue'
 import OperationLogViewer from './OperationLogViewer.vue'
 import MemoryPanel from './MemoryPanel.vue'
 import BackgroundTaskBadge from './BackgroundTaskBadge.vue'
-import type { ClipboardEntry, OperationLog, UserPreference, BackgroundTask, LogStats, PrivacyModeStatus } from '@/types'
+import WorkflowPanel from './WorkflowPanel.vue'
+import type { ClipboardEntry, OperationLog, UserPreference, BackgroundTask, LogStats, PrivacyModeStatus, WorkflowSummary, WorkflowRecordingStatus, WorkflowPlayStatus, WorkflowPreview } from '@/types'
 
 const {
     messages,
@@ -166,6 +178,20 @@ const privacyModeEnabled = ref(false)
 // ─── Background Tasks State (TASK-0301: real data from backend) ─────
 
 const backgroundTasks = ref<BackgroundTask[]>([])
+
+// ─── Workflow State (TASK-0401: real data from backend) ─────
+
+const showWorkflowPanel = ref(false)
+const workflowList = ref<WorkflowSummary[]>([])
+const workflowLoading = ref(false)
+const workflowRecording = ref(false)
+const workflowRecordingSteps = ref(0)
+const workflowPlaying = ref(false)
+const workflowPlayProgress = ref(0)
+const workflowPlayTotal = ref(0)
+const workflowPlayError = ref('')
+const workflowPreviewLoading = ref(false)
+const workflowPreview = ref<WorkflowPreview | null>(null)
 
 // ─── Clipboard Event Handlers (TASK-0201: real Bridge comm) ─────
 
@@ -236,6 +262,57 @@ function onMemoryDelete(id: number) {
 
 function onMemoryClearAll() {
     bridge.memoryAction('clear_all')
+}
+
+// ─── Workflow Event Handlers (TASK-0401: real Bridge comm) ─────
+
+function openWorkflowPanel() {
+    showWorkflowPanel.value = true
+    workflowLoading.value = true
+    workflowPreview.value = null
+    workflowPreviewLoading.value = false
+    bridge.queryWorkflows()
+}
+
+function onWorkflowStartRecording() {
+    bridge.startWorkflowRecording()
+}
+
+function onWorkflowStopRecording(name: string, description: string) {
+    bridge.stopWorkflowRecording(name, description)
+}
+
+function onWorkflowPlay(id: string) {
+    bridge.playWorkflow(id)
+}
+
+function onWorkflowRequestPreview(id: string) {
+    workflowPreviewLoading.value = true
+    workflowPreview.value = null
+    bridge.queryWorkflowPreview(id)
+}
+
+function onWorkflowConfirmPlay(id: string) {
+    workflowPreview.value = null
+    workflowPreviewLoading.value = false
+    onWorkflowPlay(id)
+}
+
+function onWorkflowCancelPreview() {
+    workflowPreview.value = null
+    workflowPreviewLoading.value = false
+}
+
+function onWorkflowCancelPlay() {
+    bridge.cancelWorkflowPlay()
+}
+
+function onWorkflowDelete(id: string) {
+    bridge.deleteWorkflow(id)
+}
+
+function onWorkflowRename(id: string, name: string) {
+    bridge.renameWorkflow(id, name)
 }
 
 const filteredConversations = computed(() => {
@@ -398,6 +475,41 @@ onMounted(() => {
         if (payload.privacyMode) {
             privacyModeEnabled.value = payload.privacyMode.enabled ?? false
         }
+    }))
+
+    // ─── Workflow Bridge handlers (TASK-0401) ─────
+    cleanups.push(bridge.onMessage('workflow_list_result', (payload: any) => {
+        workflowLoading.value = false
+        workflowList.value = payload.workflows || []
+    }))
+
+    cleanups.push(bridge.onMessage('workflow_recording_status', (payload: any) => {
+        workflowRecording.value = payload.recording ?? false
+        workflowRecordingSteps.value = payload.steps ?? 0
+    }))
+
+    cleanups.push(bridge.onMessage('workflow_play_status', (payload: any) => {
+        workflowPlaying.value = payload.playing ?? false
+        workflowPlayProgress.value = payload.progress ?? 0
+        workflowPlayTotal.value = payload.total ?? 0
+        workflowPlayError.value = payload.error || ''
+        if (payload.playing) {
+            workflowPreview.value = null
+            workflowPreviewLoading.value = false
+        }
+        // Refresh list after playback completes (runCount updated)
+        if (!payload.playing && showWorkflowPanel.value) {
+            bridge.queryWorkflows()
+        }
+    }))
+
+    cleanups.push(bridge.onMessage('workflow_preview_result', (payload: any) => {
+        workflowPreviewLoading.value = false
+        workflowPreview.value = payload.preview || null
+    }))
+
+    cleanups.push(bridge.onMessage('show_workflow_panel', () => {
+        openWorkflowPanel()
     }))
 })
 

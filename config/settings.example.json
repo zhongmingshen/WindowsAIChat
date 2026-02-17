@@ -24,7 +24,7 @@
     "theme": "dark"
   },
   "searxng": {
-    "url": "http://localhost:8888",
+    "url": "http://localhost:10280",
     "autoStartDocker": true
   },
   "privacy": {

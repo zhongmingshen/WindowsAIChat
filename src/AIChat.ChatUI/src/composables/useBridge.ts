@@ -222,6 +222,64 @@ export function useBridge() {
     send("background_tasks_query", {});
   }
 
+  // ─── Workflow Methods (TASK-0401) ────────────────
+
+  /**
+   * Query all saved workflows.
+   */
+  function queryWorkflows() {
+    send("workflow_list_query", {});
+  }
+
+  /**
+   * Start recording a new workflow.
+   */
+  function startWorkflowRecording() {
+    send("workflow_start_recording", {});
+  }
+
+  /**
+   * Stop recording and save the workflow.
+   */
+  function stopWorkflowRecording(name: string, description: string = "") {
+    send("workflow_stop_recording", { name, description });
+  }
+
+  /**
+   * Play a saved workflow by ID.
+   */
+  function playWorkflow(id: string) {
+    send("workflow_play", { id });
+  }
+
+  /**
+   * Query preview steps for a workflow before playback.
+   */
+  function queryWorkflowPreview(id: string) {
+    send("workflow_preview_query", { id });
+  }
+
+  /**
+   * Cancel currently playing workflow.
+   */
+  function cancelWorkflowPlay() {
+    send("workflow_cancel_play", {});
+  }
+
+  /**
+   * Delete a workflow by ID.
+   */
+  function deleteWorkflow(id: string) {
+    send("workflow_delete", { id });
+  }
+
+  /**
+   * Rename a workflow.
+   */
+  function renameWorkflow(id: string, name: string) {
+    send("workflow_rename", { id, name });
+  }
+
   return {
     isWebView,
     send,
@@ -245,5 +303,13 @@ export function useBridge() {
     togglePrivacyMode,
     queryPrivacyMode,
     queryBackgroundTasks,
+    queryWorkflows,
+    startWorkflowRecording,
+    stopWorkflowRecording,
+    queryWorkflowPreview,
+    playWorkflow,
+    cancelWorkflowPlay,
+    deleteWorkflow,
+    renameWorkflow,
   };
 }

@@ -6,11 +6,11 @@ services:
     container_name: aichat-searxng
     restart: unless-stopped
     ports:
-      - "8888:8080"
+      - "10280:8080"
     volumes:
       - ./settings.yml:/etc/searxng/settings.yml:ro
     environment:
-      - SEARXNG_BASE_URL=http://localhost:8888/
+      - SEARXNG_BASE_URL=http://localhost:10280/
     cap_drop:
       - ALL
     cap_add:

@@ -157,7 +157,7 @@
                         <div class="field">
                             <label class="field-label">SearXNG 地址</label>
                             <input v-model="localConfig.searxngUrl" type="text" class="field-input"
-                                placeholder="http://localhost:8888" />
+                                placeholder="http://localhost:10280" />
                         </div>
                         <div class="field checkbox-field">
                             <label class="checkbox-label">
@@ -251,7 +251,7 @@ const localConfig = reactive<AppConfig>({
     sidebarWidth: 400,
     startWithWindows: false,
     startMinimized: false,
-    searxngUrl: 'http://localhost:8888',
+    searxngUrl: 'http://localhost:10280',
     searxngAutoStartDocker: true
 })
 

@@ -2,6 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn } from "child_process";
+import { mkdir, writeFile } from "fs/promises";
+import path from "path";
 
 function log(level: "INFO" | "WARN" | "ERROR", message: string) {
   console.error(
@@ -17,6 +19,68 @@ process.on("unhandledRejection", (reason) => {
 });
 
 const MAX_OUTPUT = 100_000;
+
+const MAX_SCHTASKS_TR_LEN = 261;
+
+function sanitizeFileSegment(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+async function buildTaskCommand(
+  command: string,
+  taskName: string,
+): Promise<{ runCommand: string; note?: string }> {
+  if (command.length <= MAX_SCHTASKS_TR_LEN) {
+    return { runCommand: command };
+  }
+
+  const scriptDir = "C:\\Users\\Public\\AIChatScripts";
+  await mkdir(scriptDir, { recursive: true });
+
+  const fileName = `${sanitizeFileSegment(taskName)}_${Date.now()}.cmd`;
+  const scriptPath = path.join(scriptDir, fileName);
+  const scriptContent = `@echo off\r\n${command}\r\n`;
+  await writeFile(scriptPath, scriptContent, { encoding: "utf8" });
+
+  return {
+    runCommand: `cmd.exe /c "${scriptPath}"`,
+    note: `Original command length ${command.length} exceeds /TR limit 261. Wrapped via: ${scriptPath}`,
+  };
+}
+
+async function normalizePowerShellInlineCommand(
+  command: string,
+  taskName: string,
+): Promise<{ command: string; note?: string }> {
+  const inlineMatch = command.match(
+    /^\s*(powershell(?:\.exe)?)(?:\s+(.*?))?\s+-Command\s+"([\s\S]*)"\s*$/i,
+  );
+  if (!inlineMatch) {
+    return { command };
+  }
+
+  const exe = inlineMatch[1] || "powershell.exe";
+  const beforeCommandArgs = (inlineMatch[2] || "").trim();
+  const inlineScriptRaw = (inlineMatch[3] || "").trim();
+  const inlineScript = inlineScriptRaw.replace(/\\"/g, '"');
+
+  const scriptDir = "C:\\Users\\Public\\AIChatScripts";
+  await mkdir(scriptDir, { recursive: true });
+
+  const scriptName = `${sanitizeFileSegment(taskName)}_${Date.now()}.ps1`;
+  const scriptPath = path.join(scriptDir, scriptName);
+  await writeFile(scriptPath, `${inlineScript}\r\n`, { encoding: "utf8" });
+
+  const hasExecutionPolicy = /-ExecutionPolicy\s+/i.test(beforeCommandArgs);
+  const policyArg = hasExecutionPolicy ? "" : " -ExecutionPolicy Bypass";
+  const prefix = beforeCommandArgs ? ` ${beforeCommandArgs}` : "";
+  const converted = `${exe}${prefix}${policyArg} -File "${scriptPath}"`;
+
+  return {
+    command: converted,
+    note: `Detected inline PowerShell -Command. Converted to script file: ${scriptPath}`,
+  };
+}
 
 function truncateOutput(text: string): string {
   if (text.length <= MAX_OUTPUT) return text;
@@ -44,6 +108,59 @@ function runPowerShell(
       killed = true;
       proc.kill("SIGKILL");
       reject(new Error(`PowerShell command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    proc.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      if (stdout.length > MAX_OUTPUT) {
+        stdout = stdout.slice(0, MAX_OUTPUT);
+      }
+    });
+
+    proc.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      if (stderr.length > MAX_OUTPUT) {
+        stderr = stderr.slice(0, MAX_OUTPUT);
+      }
+    });
+
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (!killed) {
+        resolve({
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          exitCode: code ?? 1,
+        });
+      }
+    });
+
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      if (!killed) reject(err);
+    });
+  });
+}
+
+function runProcess(
+  file: string,
+  args: string[],
+  timeoutMs = 30000,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(file, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let killed = false;
+
+    const timer = setTimeout(() => {
+      killed = true;
+      proc.kill("SIGKILL");
+      reject(new Error(`${file} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     proc.stdout.on("data", (chunk: Buffer) => {
@@ -176,14 +293,20 @@ server.tool(
           };
         }
 
-        // Build schtasks command
+        const normalized = await normalizePowerShellInlineCommand(
+          command,
+          name,
+        );
+        const prepared = await buildTaskCommand(normalized.command, name);
+
+        // Build schtasks argument list (avoid manual quote escaping)
         const args: string[] = [
-          "schtasks.exe",
           "/Create",
           "/TN",
-          `"${taskPath}"`,
+          taskPath,
           "/TR",
-          `"${command}"`,
+          prepared.runCommand,
+          "/IT", // run in interactive user session (important for audible TTS)
           "/F", // force overwrite
         ];
 
@@ -217,15 +340,35 @@ server.tool(
             break;
         }
 
-        const cmd = args.join(" ");
-        const result = await runPowerShell(cmd, 15000);
+        const result = await runProcess("schtasks.exe", args, 15000);
 
         let output = result.stdout || result.stderr;
-        if (description) {
-          // Add description via PowerShell (schtasks doesn't support /RU description well)
-          const descCmd = `$task = Get-ScheduledTask -TaskPath '\\AIChat\\' -TaskName '${name}' -ErrorAction SilentlyContinue; if ($task) { $task.Description = '${description.replace(/'/g, "''")}'; Set-ScheduledTask -InputObject $task | Out-Null; Write-Output 'Description set.' }`;
-          const descResult = await runPowerShell(descCmd, 10000);
-          output += `\n${descResult.stdout}`;
+        if (normalized.note) {
+          output = `${normalized.note}\n${output}`;
+        }
+        if (prepared.note) {
+          output = `${prepared.note}\n${output}`;
+        }
+        // Post-configure task metadata/settings and return runtime diagnostics
+        const escapedDesc = (description || "").replace(/'/g, "''");
+        const tuneCmd = `
+$task = Get-ScheduledTask -TaskPath '\\AIChat\\' -TaskName '${name}' -ErrorAction SilentlyContinue
+if ($task) {
+  if ('${escapedDesc}' -ne '') { $task.Description = '${escapedDesc}' }
+  if ($task.Settings) { $task.Settings.StartWhenAvailable = $true }
+  Set-ScheduledTask -InputObject $task | Out-Null
+  $info = Get-ScheduledTaskInfo -TaskPath '\\AIChat\\' -TaskName '${name}' -ErrorAction SilentlyContinue
+  if ($info) {
+    Write-Output "StartWhenAvailable set."
+    Write-Output ("NextRunTime={0}" -f $info.NextRunTime)
+    Write-Output ("LastRunTime={0}" -f $info.LastRunTime)
+    Write-Output ("LastTaskResult={0}" -f $info.LastTaskResult)
+  }
+}
+`;
+        const tuneResult = await runPowerShell(tuneCmd, 12000);
+        if (tuneResult.stdout) {
+          output += `\n${tuneResult.stdout}`;
         }
 
         return {
@@ -242,8 +385,9 @@ server.tool(
       }
 
       if (action === "delete") {
-        const result = await runPowerShell(
-          `schtasks.exe /Delete /TN "${taskPath}" /F`,
+        const result = await runProcess(
+          "schtasks.exe",
+          ["/Delete", "/TN", taskPath, "/F"],
           10000,
         );
         return {
@@ -261,8 +405,9 @@ server.tool(
       }
 
       if (action === "enable") {
-        const result = await runPowerShell(
-          `schtasks.exe /Change /TN "${taskPath}" /ENABLE`,
+        const result = await runProcess(
+          "schtasks.exe",
+          ["/Change", "/TN", taskPath, "/ENABLE"],
           10000,
         );
         return {
@@ -280,8 +425,9 @@ server.tool(
       }
 
       if (action === "disable") {
-        const result = await runPowerShell(
-          `schtasks.exe /Change /TN "${taskPath}" /DISABLE`,
+        const result = await runProcess(
+          "schtasks.exe",
+          ["/Change", "/TN", taskPath, "/DISABLE"],
           10000,
         );
         return {
@@ -299,8 +445,9 @@ server.tool(
       }
 
       if (action === "run") {
-        const result = await runPowerShell(
-          `schtasks.exe /Run /TN "${taskPath}"`,
+        const result = await runProcess(
+          "schtasks.exe",
+          ["/Run", "/TN", taskPath],
           10000,
         );
         return {
@@ -359,9 +506,9 @@ server.tool(
     try {
       let cmd: string;
       if (all) {
-        cmd = `Get-ScheduledTask | Select-Object TaskPath, TaskName, State, @{N='Description';E={$_.Description}} | ConvertTo-Json -Compress`;
+        cmd = `Get-ScheduledTask | ForEach-Object { $t = $_; $i = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue; [PSCustomObject]@{ TaskPath = $t.TaskPath; TaskName = $t.TaskName; State = $t.State; NextRunTime = if($i){$i.NextRunTime}else{$null}; LastRunTime = if($i){$i.LastRunTime}else{$null}; LastTaskResult = if($i){$i.LastTaskResult}else{$null}; Description = $t.Description } } | ConvertTo-Json -Compress`;
       } else {
-        cmd = `Get-ScheduledTask -TaskPath '\\AIChat\\*' -ErrorAction SilentlyContinue | Select-Object TaskPath, TaskName, State, @{N='Description';E={$_.Description}} | ConvertTo-Json -Compress`;
+        cmd = `Get-ScheduledTask -TaskPath '\\AIChat\\*' -ErrorAction SilentlyContinue | ForEach-Object { $t = $_; $i = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue; [PSCustomObject]@{ TaskPath = $t.TaskPath; TaskName = $t.TaskName; State = $t.State; NextRunTime = if($i){$i.NextRunTime}else{$null}; LastRunTime = if($i){$i.LastRunTime}else{$null}; LastTaskResult = if($i){$i.LastTaskResult}else{$null}; Description = $t.Description } } | ConvertTo-Json -Compress`;
       }
 
       const result = await runPowerShell(cmd, 15000);
@@ -435,7 +582,7 @@ server.tool(
 
       const lines = tasks.map(
         (t: any) =>
-          `${t.TaskPath || ""}${t.TaskName || ""} | State: ${t.State || "Unknown"} | ${t.Description || ""}`,
+          `${t.TaskPath || ""}${t.TaskName || ""} | State: ${t.State || "Unknown"} | Next: ${t.NextRunTime || "N/A"} | Last: ${t.LastRunTime || "N/A"} | LastResult: ${t.LastTaskResult ?? "N/A"} | ${t.Description || ""}`,
       );
       return {
         content: [

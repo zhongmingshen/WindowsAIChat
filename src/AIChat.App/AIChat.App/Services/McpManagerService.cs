@@ -513,31 +513,42 @@ public class McpManagerService : IDisposable
         });
         LocalLogger.Debug($"SendRequestAsync requestPreview server={conn.Name}, method={request.Method}, id={id}, payload={LocalLogger.Preview(json, 1500)}");
 
+        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        conn.PendingRequests[id] = tcs;
+        EnsureReaderStarted(conn);
+
         await conn.WriteSemaphore.WaitAsync(ct);
         try
         {
             await conn.Process.StandardInput.WriteLineAsync(json);
             await conn.Process.StandardInput.FlushAsync();
         }
+        catch
+        {
+            conn.PendingRequests.TryRemove(id, out _);
+            throw;
+        }
         finally
         {
             conn.WriteSemaphore.Release();
         }
 
-        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        conn.PendingRequests[id] = tcs;
-        EnsureReaderStarted(conn);
-
         var timeout = GetTimeoutForMethod(request.Method);
         LocalLogger.Info($"SendRequestAsync wait server={conn.Name}, method={request.Method}, id={id}, timeoutSec={timeout.TotalSeconds}");
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeout);
-        using var ctr = timeoutCts.Token.Register(() =>
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var timeoutCtr = timeoutCts.Token.Register(() =>
         {
             if (conn.PendingRequests.TryRemove(id, out var pending))
             {
                 pending.TrySetException(new TimeoutException($"MCP request timeout. server={conn.Name}, method={request.Method}, timeout={timeout.TotalSeconds}s"));
+            }
+        });
+        using var cancelCtr = ct.Register(() =>
+        {
+            if (conn.PendingRequests.TryRemove(id, out var pending))
+            {
+                pending.TrySetCanceled(ct);
             }
         });
 

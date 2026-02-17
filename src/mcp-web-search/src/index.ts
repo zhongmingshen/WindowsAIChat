@@ -19,7 +19,7 @@ process.on("unhandledRejection", (reason) => {
 });
 
 // SearXNG instance URL (configurable via env)
-const SEARXNG_URL = process.env.SEARXNG_URL || "http://localhost:8888";
+const SEARXNG_URL = process.env.SEARXNG_URL || "http://localhost:10280";
 const MAX_FETCH_SIZE = 200_000; // 200KB max page content
 const FALLBACK_TIMEOUT_MS = 15000;
 const MAX_SEARCH_HISTORY = 200;

@@ -7,6 +7,8 @@ if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "LAUNCH_DIR=%CD%"
 if not defined LAUNCH_DIR set "LAUNCH_DIR=%ROOT%"
 
+set "APP_TFM=net8.0-windows10.0.17763.0"
+
 set "PAUSE_ON_EXIT=1"
 for %%A in (%*) do (
     if /I "%%~A"=="--no-pause" set "PAUSE_ON_EXIT=0"
@@ -53,6 +55,9 @@ echo 项目根目录: %ROOT%
 echo 开始时间: %date% %time%
 echo ==============================================================
 echo.
+
+call :clean_runtime_logs
+if errorlevel 1 goto :fail
 
 call :check_command node "Node.js"
 if errorlevel 1 goto :fail
@@ -119,7 +124,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-set "APP_EXE=%ROOT%\src\AIChat.App\AIChat.App\bin\Debug\net8.0-windows\AIChat.App.exe"
+set "APP_EXE=%ROOT%\src\AIChat.App\AIChat.App\bin\Debug\%APP_TFM%\AIChat.App.exe"
 if not exist "%APP_EXE%" (
     popd
     echo [ERROR] 未找到可执行文件: %APP_EXE%
@@ -193,7 +198,7 @@ echo.
 exit /b 0
 
 :prepare_runtime_assets
-set "EXE_OUT=%ROOT%\src\AIChat.App\AIChat.App\bin\Debug\net8.0-windows"
+set "EXE_OUT=%ROOT%\src\AIChat.App\AIChat.App\bin\Debug\%APP_TFM%"
 set "MCP_OUT=%EXE_OUT%\mcp"
 set "UI_OUT=%EXE_OUT%\ui"
 
@@ -213,7 +218,7 @@ if errorlevel 1 exit /b 1
 call :copy_mcp_service "powershell" "src\mcp-powershell\dist\index.mjs" "执行 PowerShell 命令：运行系统命令、管理进程、操作文件系统"
 if errorlevel 1 exit /b 1
 
-call :copy_mcp_service "web-search" "src\mcp-web-search\dist\index.mjs" "网络搜索与抓取：通过 SearXNG 搜索引擎查询信息、抓取网页内容" "SEARXNG_URL=http://localhost:8888"
+call :copy_mcp_service "web-search" "src\mcp-web-search\dist\index.mjs" "网络搜索与抓取：通过 SearXNG 搜索引擎查询信息、抓取网页内容" "SEARXNG_URL=http://localhost:10280"
 if errorlevel 1 exit /b 1
 
 call :copy_mcp_service "window-manager" "src\mcp-window-manager\dist\index.mjs" "窗口管理：列出窗口、窗口置顶、分屏布局、截图、系统通知、UI自动化"
@@ -248,6 +253,27 @@ if errorlevel 1 (
 )
 
 echo [OK] 运行时资源准备完成
+echo.
+exit /b 0
+
+:clean_runtime_logs
+set "RUNTIME_LOG_DIR=%ROOT%\src\AIChat.App\AIChat.App\bin\Debug\%APP_TFM%\logs"
+echo [STEP] 清理历史运行日志...
+echo [PATH] %RUNTIME_LOG_DIR%
+
+if not exist "%RUNTIME_LOG_DIR%" (
+    echo [INFO] 运行日志目录不存在，跳过清理。
+    echo.
+    exit /b 0
+)
+
+set "DELETED_COUNT=0"
+for %%F in ("%RUNTIME_LOG_DIR%\*.log") do (
+    del /f /q "%%~fF" >nul 2>&1
+    if not exist "%%~fF" set /a DELETED_COUNT+=1
+)
+
+echo [OK] 已清理日志文件数量: !DELETED_COUNT!
 echo.
 exit /b 0
 

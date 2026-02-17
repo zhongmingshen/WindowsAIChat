@@ -184,3 +184,44 @@ export interface PrivacyModeStatus {
   requirePassword: boolean;
   alwaysConfirmTools: string[];
 }
+
+// ─── Workflow Types (TASK-0401) ────────────
+
+export interface WorkflowSummary {
+  id: string;
+  name: string;
+  description: string;
+  stepCount: number;
+  createdAt: string;
+  lastRunAt: string | null;
+  runCount: number;
+}
+
+export interface WorkflowRecordingStatus {
+  recording: boolean;
+  steps: number;
+}
+
+export interface WorkflowPlayStatus {
+  playing: boolean;
+  progress?: number;
+  total?: number;
+  error?: string;
+}
+
+export interface WorkflowPreviewStep {
+  index: number;
+  type: string;
+  delayMs: number;
+  summary: string;
+}
+
+export interface WorkflowPreview {
+  id: string;
+  name: string;
+  description: string;
+  stepCount: number;
+  shownStepCount: number;
+  truncated: boolean;
+  steps: WorkflowPreviewStep[];
+}

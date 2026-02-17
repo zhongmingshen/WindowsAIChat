@@ -106,7 +106,7 @@ public class SidebarSettings
 public class SearxngSettings
 {
     [JsonPropertyName("url")]
-    public string Url { get; set; } = "http://localhost:8888";
+    public string Url { get; set; } = "http://localhost:10280";
 
     [JsonPropertyName("autoStartDocker")]
     public bool AutoStartDocker { get; set; } = true;
