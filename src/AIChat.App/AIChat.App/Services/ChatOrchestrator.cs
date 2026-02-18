@@ -224,11 +224,13 @@ public class ChatOrchestrator
                 var streamContentDeltaChars = 0;
                 var streamReasoningDeltaChars = 0;
                 var streamChunkCount = 0;
+                const int bridgeFlushMinMs = 8;
+                const int bridgeFlushMinChars = 24;
 
                 void FlushBridgeChunks(bool force = false)
                 {
-                    if (!force && flushWatch.ElapsedMilliseconds < 40 &&
-                        pendingContent.Length < 160 && pendingReasoning.Length < 160)
+                    if (!force && flushWatch.ElapsedMilliseconds < bridgeFlushMinMs &&
+                        pendingContent.Length < bridgeFlushMinChars && pendingReasoning.Length < bridgeFlushMinChars)
                     {
                         return;
                     }

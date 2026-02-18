@@ -3603,6 +3603,7 @@ server.tool(
       const cmd = `
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+    Add-Type -AssemblyName WindowsBase
 
 try {
   $point = New-Object System.Windows.Point(${x}, ${y})

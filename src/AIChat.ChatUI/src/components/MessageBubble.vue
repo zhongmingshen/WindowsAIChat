@@ -18,12 +18,12 @@
     <!-- Assistant message -->
     <div v-else-if="message.role === 'assistant'" class="bubble ai-bubble">
       <div v-if="message.reasoningContent" class="reasoning-wrap">
-        <button class="reasoning-toggle" type="button" :aria-expanded="showReasoning"
+        <button class="reasoning-toggle" type="button" :aria-expanded="isReasoningExpanded"
           @click="showReasoning = !showReasoning">
           <span>思维链</span>
-          <span class="reasoning-arrow">{{ showReasoning ? '▾' : '▸' }}</span>
+          <span class="reasoning-arrow">{{ isReasoningExpanded ? '▾' : '▸' }}</span>
         </button>
-        <div v-if="showReasoning" class="reasoning-content">{{ displayedReasoning }}</div>
+        <div v-if="isReasoningExpanded" class="reasoning-content">{{ displayedReasoning }}</div>
       </div>
 
       <!-- Tool calls -->
@@ -97,6 +97,11 @@ const renderedContent = computed(() => {
   if (!props.message.content) return ''
   const html = marked.parse(props.message.content) as string
   return DOMPurify.sanitize(html)
+})
+
+const isReasoningExpanded = computed(() => {
+  if (props.isStreaming) return true
+  return showReasoning.value
 })
 
 const displayedReasoning = computed(() => {

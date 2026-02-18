@@ -15,6 +15,7 @@ export function useChat() {
 
   const messages = ref<ChatMessage[]>([]);
   const isGenerating = ref(false);
+  const generationStatusText = ref("");
   const currentStreamContent = ref("");
   const currentReasoningContent = ref("");
   const streamingAssistantId = ref("");
@@ -222,7 +223,7 @@ export function useChat() {
 
   function scheduleStreamFlush() {
     if (streamFlushTimer !== null) return;
-    streamFlushTimer = window.setTimeout(flushStreamDeltas, 16);
+    streamFlushTimer = window.setTimeout(flushStreamDeltas, 8);
   }
 
   function beginNextAssistantSegment() {
@@ -438,6 +439,7 @@ export function useChat() {
           }
         }
         isGenerating.value = false;
+        generationStatusText.value = "";
         resetRoundStreamState();
         activeToolCalls.value.clear();
       }),
@@ -448,8 +450,38 @@ export function useChat() {
       bridge.onMessage("chat_cancelled", () => {
         flushStreamDeltas();
         isGenerating.value = false;
+        generationStatusText.value = "";
         resetRoundStreamState();
       }),
+    );
+
+    cleanups.push(
+      bridge.onMessage(
+        "vision_preprocess_status",
+        (payload: { status?: string; message?: string }) => {
+          const status = payload?.status ?? "";
+          const message = payload?.message ?? "";
+
+          if (status === "running") {
+            generationStatusText.value = message || "正在解析图片...";
+            return;
+          }
+
+          if (status === "success") {
+            generationStatusText.value =
+              message || "图片解析完成，正在生成回答...";
+            return;
+          }
+
+          if (status === "error") {
+            generationStatusText.value =
+              message || "图片解析失败，正在降级处理...";
+            return;
+          }
+
+          generationStatusText.value = "";
+        },
+      ),
     );
 
     // Handle tool confirmation request
@@ -463,6 +495,7 @@ export function useChat() {
     cleanups.push(
       bridge.onMessage("error", (payload: { message: string }) => {
         isGenerating.value = false;
+        generationStatusText.value = "";
         messages.value.push({
           id: "err-" + Date.now(),
           role: "assistant",
@@ -479,6 +512,7 @@ export function useChat() {
         resetRoundStreamState();
         activeToolCalls.value.clear();
         isGenerating.value = false;
+        generationStatusText.value = "";
       }),
     );
 
@@ -666,6 +700,9 @@ export function useChat() {
     });
 
     isGenerating.value = true;
+    generationStatusText.value = images?.length
+      ? "图片已收到，准备解析中..."
+      : "正在生成回答...";
     resetRoundStreamState();
 
     // Send to backend
@@ -675,6 +712,7 @@ export function useChat() {
   function cancelGeneration() {
     bridge.cancel();
     isGenerating.value = false;
+    generationStatusText.value = "";
   }
 
   function newChat() {
@@ -682,6 +720,7 @@ export function useChat() {
     messages.value = [];
     resetRoundStreamState();
     isGenerating.value = false;
+    generationStatusText.value = "";
   }
 
   function loadConversation(id: string) {
@@ -827,6 +866,7 @@ export function useChat() {
   return {
     messages,
     isGenerating,
+    generationStatusText,
     currentStreamContent,
     currentReasoningContent,
     streamingAssistantId,

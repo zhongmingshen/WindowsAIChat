@@ -232,17 +232,35 @@ server.tool(
     log("INFO", `file_delete start targetPath=${targetPath}`);
     try {
       const resolvedPath = path.resolve(targetPath);
-      await fs.access(resolvedPath);
+      const stat = await fs.stat(resolvedPath);
+      if (stat.isDirectory()) {
+        throw new Error(
+          "Deleting directories is not supported by file_delete. Please provide a file path.",
+        );
+      }
 
-      // Dynamic import for ESM trash module
-      const { default: trash } = await import("trash");
-      await trash(resolvedPath);
+      const script = [
+        `Add-Type -AssemblyName Microsoft.VisualBasic`,
+        `$target = ${psQuote(resolvedPath)}`,
+        `if (-not (Test-Path -LiteralPath $target)) { throw \"Path not found: $target\" }`,
+        `$item = Get-Item -LiteralPath $target -Force`,
+        `if ($item.PSIsContainer) { throw \"Deleting directories is not supported by file_delete.\" }`,
+        `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)`,
+        `Write-Output (\"Successfully moved to recycle bin: \" + $target)`,
+      ].join("\n");
+
+      const result = await executePowerShell(script, POWERSHELL_TIMEOUT_MS);
+      if (result.exitCode !== 0) {
+        throw new Error(result.stderr || "Failed to delete file");
+      }
 
       return {
         content: [
           {
             type: "text" as const,
-            text: `Successfully moved to recycle bin: ${resolvedPath}`,
+            text:
+              result.stdout ||
+              `Successfully moved to recycle bin: ${resolvedPath}`,
           },
         ],
       };
@@ -911,7 +929,7 @@ server.tool(
           `  ModifiedTime=$item.LastWriteTime.ToString('o');`,
           `  Attributes=$item.Attributes.ToString()`,
           `} | ConvertTo-Json -Compress`,
-        ].join(";");
+        ].join("\n");
 
         const result = await executePowerShell(script, POWERSHELL_TIMEOUT_MS);
         if (result.exitCode !== 0) {
@@ -967,7 +985,7 @@ server.tool(
       );
 
       const result = await executePowerShell(
-        setLines.join(";"),
+        setLines.join("\n"),
         POWERSHELL_TIMEOUT_MS,
       );
       if (result.exitCode !== 0) {
@@ -1518,6 +1536,21 @@ server.tool(
       `smart_file_search start keywords=${JSON.stringify(keywords)} extensions=${JSON.stringify(extensions)} dateFrom=${dateFrom} dateTo=${dateTo} namePattern=${namePattern} scope=${scope || "全盘"} maxResults=${maxResults}`,
     );
     try {
+      const normalizedScope = scope ? path.resolve(scope) : undefined;
+      if (normalizedScope) {
+        let scopeStat;
+        try {
+          scopeStat = await fs.stat(normalizedScope);
+        } catch (err: any) {
+          throw new Error(
+            `搜索范围不存在: ${normalizedScope} (${err?.message || "ENOENT"})`,
+          );
+        }
+        if (!scopeStat.isDirectory()) {
+          throw new Error(`搜索范围不是目录: ${normalizedScope}`);
+        }
+      }
+
       // Build structured SearchParams directly from AI-provided fields
       const params: SearchParams = {
         keywords: keywords ?? [],
@@ -1543,12 +1576,16 @@ server.tool(
 
       // Try Everything first, fallback to glob
       try {
-        results = await searchWithEverything(params, maxResults, scope);
+        results = await searchWithEverything(
+          params,
+          maxResults,
+          normalizedScope,
+        );
         searchEngine = "Everything";
         log("INFO", `Everything returned ${results.length} results`);
       } catch {
         log("INFO", "Everything not available, falling back to glob search");
-        const searchScope = scope || "C:\\";
+        const searchScope = normalizedScope || "C:\\";
         results = await searchWithGlob(params, searchScope, maxResults);
         searchEngine = "glob";
         log("INFO", `Glob returned ${results.length} results`);

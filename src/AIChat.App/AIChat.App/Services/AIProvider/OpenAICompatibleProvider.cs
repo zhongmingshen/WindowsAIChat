@@ -43,10 +43,11 @@ public class OpenAICompatibleProvider : IAIProvider, IDisposable
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         LocalLogger.Info($"StreamChatAsync start model={_config.Model}, messageCount={messages.Count}, toolCount={tools?.Count ?? 0}");
+        var requestMessages = PrepareMessagesForRequest(messages);
         var requestBody = new Dictionary<string, object>
         {
             ["model"] = _config.Model,
-            ["messages"] = messages,
+            ["messages"] = requestMessages,
             ["stream"] = true
         };
 
@@ -222,6 +223,46 @@ public class OpenAICompatibleProvider : IAIProvider, IDisposable
                 yield return chunk;
             }
         }
+    }
+
+    private List<ProviderMessage> PrepareMessagesForRequest(List<ProviderMessage> messages)
+    {
+        var result = new List<ProviderMessage>(messages.Count);
+        var enforceReasoningForToolCalls =
+            !string.IsNullOrWhiteSpace(_config.Model) &&
+            _config.Model.Contains("deepseek-reasoner", StringComparison.OrdinalIgnoreCase);
+
+        var patchedCount = 0;
+
+        foreach (var msg in messages)
+        {
+            var cloned = new ProviderMessage
+            {
+                Role = msg.Role,
+                Content = msg.Content,
+                ReasoningContent = msg.ReasoningContent,
+                ToolCalls = msg.ToolCalls,
+                ToolCallId = msg.ToolCallId
+            };
+
+            if (enforceReasoningForToolCalls &&
+                string.Equals(cloned.Role, "assistant", StringComparison.OrdinalIgnoreCase) &&
+                cloned.ToolCalls is { Count: > 0 } &&
+                cloned.ReasoningContent == null)
+            {
+                cloned.ReasoningContent = string.Empty;
+                patchedCount++;
+            }
+
+            result.Add(cloned);
+        }
+
+        if (patchedCount > 0)
+        {
+            LocalLogger.Info($"PrepareMessagesForRequest patched reasoning_content for assistant tool-calls. patched={patchedCount}");
+        }
+
+        return result;
     }
 
     public async Task<string?> GenerateTitleAsync(

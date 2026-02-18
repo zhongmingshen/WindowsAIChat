@@ -5,9 +5,10 @@ import path from "path";
 import { promises as fs } from "fs";
 import pdfParse from "pdf-parse";
 import { PDFDocument } from "pdf-lib";
-import * as xlsx from "xlsx/xlsx.mjs";
+import * as xlsx from "xlsx";
 import mammoth from "mammoth";
 import JSZip from "jszip";
+import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 
 function log(level: "INFO" | "WARN" | "ERROR", message: string) {
   console.error(
@@ -61,6 +62,22 @@ async function ensureDirectoryExists(dirPath: string): Promise<string> {
   const resolved = path.resolve(dirPath);
   await fs.mkdir(resolved, { recursive: true });
   return resolved;
+}
+
+async function readWorkbook(filePath: string): Promise<xlsx.WorkBook> {
+  const bytes = await fs.readFile(filePath);
+  return xlsx.read(bytes, { type: "buffer", cellDates: true });
+}
+
+async function writeWorkbook(
+  workbook: xlsx.WorkBook,
+  filePath: string,
+): Promise<void> {
+  const out = xlsx.write(workbook, {
+    type: "buffer",
+    bookType: "xlsx",
+  }) as Buffer;
+  await fs.writeFile(filePath, out);
 }
 
 function parsePageSpec(
@@ -662,7 +679,7 @@ server.tool(
     );
     try {
       const resolved = await ensureFileExists(filePath);
-      const workbook = xlsx.readFile(resolved, { cellDates: true });
+      const workbook = await readWorkbook(resolved);
       const sheet = resolveSheet(workbook, sheetName);
       const selectedRange = range?.trim() ? range.trim() : undefined;
 
@@ -750,7 +767,7 @@ server.tool(
     );
     try {
       const resolved = await ensureFileExists(filePath);
-      const workbook = xlsx.readFile(resolved, { cellDates: true });
+      const workbook = await readWorkbook(resolved);
       const sheet = resolveSheet(workbook, sheetName);
 
       const rows = xlsx.utils.sheet_to_json<unknown[]>(sheet, {
@@ -994,7 +1011,7 @@ server.tool(
         [".xlsx", ".xls", ".csv"].includes(inputExt) &&
         outputFormat === "csv"
       ) {
-        const workbook = xlsx.readFile(resolvedInput, { cellDates: true });
+        const workbook = await readWorkbook(resolvedInput);
         const sheet = resolveSheet(workbook);
         outputContent = xlsx.utils.sheet_to_csv(sheet);
         await fs.writeFile(resolvedOutput, outputContent, "utf-8");
@@ -1002,7 +1019,7 @@ server.tool(
         [".xlsx", ".xls", ".csv"].includes(inputExt) &&
         outputFormat === "json"
       ) {
-        const workbook = xlsx.readFile(resolvedInput, { cellDates: true });
+        const workbook = await readWorkbook(resolvedInput);
         const sheet = resolveSheet(workbook);
         const jsonData = xlsx.utils.sheet_to_json<Record<string, unknown>>(
           sheet,
@@ -1099,7 +1116,7 @@ server.tool(
       let workbook: xlsx.WorkBook;
       const fileExists = await fs.stat(resolved).catch(() => null);
       if (fileExists) {
-        workbook = xlsx.readFile(resolved, { cellDates: true });
+        workbook = await readWorkbook(resolved);
       } else {
         workbook = xlsx.utils.book_new();
       }
@@ -1160,7 +1177,7 @@ server.tool(
         }
       }
 
-      xlsx.writeFile(workbook, resolved);
+      await writeWorkbook(workbook, resolved);
       const rowCount = Array.isArray(parsedData) ? parsedData.length : 0;
       log(
         "INFO",
@@ -1225,83 +1242,52 @@ server.tool(
         throw new Error("content must be a non-empty array of content blocks.");
       }
 
-      // Build a minimal DOCX using JSZip (OpenXML format)
-      const zip = new JSZip();
-
-      // [Content_Types].xml
-      zip.file(
-        "[Content_Types].xml",
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-          "</Types>",
-      );
-
-      // _rels/.rels
-      zip.file(
-        "_rels/.rels",
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-          "</Relationships>",
-      );
-
-      // word/_rels/document.xml.rels
-      zip.file(
-        "word/_rels/document.xml.rels",
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          "</Relationships>",
-      );
-
-      // Build document.xml body
-      let bodyXml = "";
+      const paragraphs: Paragraph[] = [];
       for (const block of blocks) {
         if (block.type === "heading") {
-          const level = Math.max(1, Math.min(block.level ?? 1, 6));
-          bodyXml += `<w:p><w:pPr><w:pStyle w:val="Heading${level}"/></w:pPr>`;
-          bodyXml += buildRunXml(block.text || "", block.bold, block.italic);
-          bodyXml += "</w:p>";
-        } else if (block.type === "list" && Array.isArray(block.items)) {
-          for (const item of block.items) {
-            bodyXml += `<w:p><w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>`;
-            bodyXml += buildRunXml(String(item), block.bold, block.italic);
-            bodyXml += "</w:p>";
-          }
-        } else {
-          // paragraph (default)
-          bodyXml += "<w:p>";
-          bodyXml += buildRunXml(block.text || "", block.bold, block.italic);
-          bodyXml += "</w:p>";
+          paragraphs.push(
+            new Paragraph({
+              heading: toHeadingLevel(block.level),
+              children: [
+                createTextRun(block.text ?? "", block.bold, block.italic),
+              ],
+            }),
+          );
+          continue;
         }
+
+        if (block.type === "list" && Array.isArray(block.items)) {
+          for (const item of block.items) {
+            paragraphs.push(
+              new Paragraph({
+                bullet: { level: 0 },
+                children: [
+                  createTextRun(String(item), block.bold, block.italic),
+                ],
+              }),
+            );
+          }
+          continue;
+        }
+
+        paragraphs.push(
+          new Paragraph({
+            children: [
+              createTextRun(block.text ?? "", block.bold, block.italic),
+            ],
+          }),
+        );
       }
 
-      const documentXml =
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-        '<w:document xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" ' +
-        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ' +
-        'xmlns:o="urn:schemas-microsoft-com:office:office" ' +
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' +
-        'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" ' +
-        'xmlns:v="urn:schemas-microsoft-com:vml" ' +
-        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
-        'xmlns:w10="urn:schemas-microsoft-com:office:word" ' +
-        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
-        'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ' +
-        'xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" ' +
-        'xmlns:wpi="http://schemas.microsoft.com/office/word/2010/wordprocessingInk" ' +
-        'xmlns:wne="http://schemas.microsoft.com/office/word/2006/wordml" ' +
-        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ' +
-        'mc:Ignorable="w14 wp14">' +
-        "<w:body>" +
-        bodyXml +
-        "</w:body></w:document>";
+      const doc = new Document({
+        sections: [
+          {
+            children: paragraphs,
+          },
+        ],
+      });
 
-      zip.file("word/document.xml", documentXml);
-
-      const buffer = await zip.generateAsync({ type: "nodebuffer" });
+      const buffer = await Packer.toBuffer(doc);
       await fs.writeFile(resolved, buffer);
 
       log("INFO", `word_write success: ${resolved}, blocks=${blocks.length}`);
@@ -1332,24 +1318,34 @@ interface ContentBlock {
   italic?: boolean;
 }
 
-function escapeXml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+function toHeadingLevel(level?: number) {
+  const normalized = Math.max(1, Math.min(level ?? 1, 6));
+  switch (normalized) {
+    case 1:
+      return HeadingLevel.HEADING_1;
+    case 2:
+      return HeadingLevel.HEADING_2;
+    case 3:
+      return HeadingLevel.HEADING_3;
+    case 4:
+      return HeadingLevel.HEADING_4;
+    case 5:
+      return HeadingLevel.HEADING_5;
+    default:
+      return HeadingLevel.HEADING_6;
+  }
 }
 
-function buildRunXml(text: string, bold?: boolean, italic?: boolean): string {
-  let rPr = "";
-  if (bold || italic) {
-    rPr = "<w:rPr>";
-    if (bold) rPr += "<w:b/>";
-    if (italic) rPr += "<w:i/>";
-    rPr += "</w:rPr>";
-  }
-  return `<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+function createTextRun(
+  text: string,
+  bold?: boolean,
+  italic?: boolean,
+): TextRun {
+  return new TextRun({
+    text,
+    bold: Boolean(bold),
+    italics: Boolean(italic),
+  });
 }
 
 async function main() {

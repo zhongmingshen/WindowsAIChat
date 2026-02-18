@@ -21,6 +21,7 @@
         <span class="loading-dot">●</span>
         <span class="loading-dot">●</span>
       </div>
+      <div class="loading-text">{{ loadingStatusText || '正在生成回答...' }}</div>
     </div>
   </div>
 </template>
@@ -34,6 +35,7 @@ const props = defineProps<{
   messages: ChatMessage[]
   isGenerating: boolean
   streamingAssistantId?: string
+  loadingStatusText?: string
 }>()
 
 const emit = defineEmits<{
@@ -152,6 +154,7 @@ function isNearBottom(): boolean {
 .loading-indicator {
   display: flex;
   align-items: center;
+  gap: var(--space-2);
   padding: var(--space-3);
 }
 
@@ -160,5 +163,10 @@ function isNearBottom(): boolean {
   gap: var(--space-1);
   color: var(--text-muted);
   font-size: 8px;
+}
+
+.loading-text {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
 }
 </style>

@@ -47,7 +47,7 @@
 
         <!-- Messages area -->
         <MessageList :messages="messages" :isGenerating="isGenerating" :streaming-assistant-id="streamingAssistantId"
-            @regenerate="handleRegenerate" />
+            :loading-status-text="generationStatusText" @regenerate="handleRegenerate" />
 
         <!-- Input area -->
         <ChatInput :isGenerating="isGenerating" @send="sendMessage" @cancel="cancelGeneration" @new-chat="newChat" />
@@ -122,6 +122,7 @@ import type { ClipboardEntry, OperationLog, UserPreference, BackgroundTask, LogS
 const {
     messages,
     isGenerating,
+    generationStatusText,
     streamingAssistantId,
     config,
     conversationSummaries,

@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private WorkflowPlayer? _workflowPlayer;
     private WorkflowMiniControlWindow? _workflowMiniControlWindow;
     private DispatcherTimer? _workflowMiniKeepAliveTimer;
+    private readonly VisionPreprocessor _visionPreprocessor = new();
     private bool _workflowUiHiddenByAutomation;
     private string _currentMode = "appbar";
     private bool _isShuttingDown;
@@ -293,8 +294,52 @@ public partial class MainWindow : Window
                     }
                     if (!string.IsNullOrEmpty(content) && _orchestrator != null)
                     {
-                        await _orchestrator.ProcessUserMessageAsync(content, images);
-                        HandleGetConversations();
+                        var messageForLlm = content;
+                        var imagesForLlm = images;
+
+                        if (images != null && images.Count > 0 && _settingsManager != null)
+                        {
+                            LocalLogger.Info($"Vision preprocess start. imageCount={images.Count}");
+                            _bridge?.Send("vision_preprocess_status", new
+                            {
+                                status = "running",
+                                message = $"正在解析 {images.Count} 张图片...",
+                                imageCount = images.Count
+                            });
+                            try
+                            {
+                                var visionResult = await _visionPreprocessor.AnalyzeAsync(
+                                    _settingsManager.Settings.AI.Vision,
+                                    content,
+                                    images);
+
+                                messageForLlm = BuildLlmMessageWithVisionContext(content, visionResult);
+                                imagesForLlm = null;
+                                LocalLogger.Info($"Vision preprocess done. resultLen={visionResult.Length}");
+                                _bridge?.Send("vision_preprocess_status", new
+                                {
+                                    status = "success",
+                                    message = "图片解析完成，正在交给主模型推理。",
+                                    imageCount = images.Count,
+                                    resultLength = visionResult.Length
+                                });
+                            }
+                            catch (Exception ex)
+                            {
+                                LocalLogger.Error("Vision preprocess failed. Falling back to text-only context.", ex);
+                                messageForLlm = BuildLlmMessageWithVisionFailure(content, ex.Message);
+                                imagesForLlm = null;
+                                _bridge?.Send("vision_preprocess_status", new
+                                {
+                                    status = "error",
+                                    message = "图片解析失败，已降级为文本处理。",
+                                    imageCount = images.Count,
+                                    error = ex.Message
+                                });
+                            }
+                        }
+
+                        await RunChatProcessingAsync(messageForLlm, imagesForLlm);
                     }
                     break;
 
@@ -823,8 +868,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(selectedText) && _orchestrator != null)
                 {
                     _bridge?.SendHotkeyTriggered(action, selectedText);
-                    _ = _orchestrator.ProcessUserMessageAsync($"请将以下文本翻译为中文（如果原文是中文则翻译为英文）：\n\n{selectedText}");
-                    HandleGetConversations();
+                    _ = RunChatProcessingAsync($"请将以下文本翻译为中文（如果原文是中文则翻译为英文）：\n\n{selectedText}");
                 }
                 else
                 {
@@ -837,8 +881,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(selectedText) && _orchestrator != null)
                 {
                     _bridge?.SendHotkeyTriggered(action, selectedText);
-                    _ = _orchestrator.ProcessUserMessageAsync($"请解释以下代码/文本：\n\n{selectedText}");
-                    HandleGetConversations();
+                    _ = RunChatProcessingAsync($"请解释以下代码/文本：\n\n{selectedText}");
                 }
                 else
                 {
@@ -852,8 +895,7 @@ public partial class MainWindow : Window
                 // Screenshot analysis: notify frontend, the AI can use mcp-window-manager screenshot tool
                 if (_orchestrator != null)
                 {
-                    _ = _orchestrator.ProcessUserMessageAsync("请截取当前屏幕并分析截图内容。");
-                    HandleGetConversations();
+                    _ = RunChatProcessingAsync("请截取当前屏幕并分析截图内容。");
                 }
                 break;
 
@@ -1246,6 +1288,22 @@ public partial class MainWindow : Window
             settingsJson = JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }),
             mcpServersJson = JsonSerializer.Serialize(_settingsManager.McpConfig, new JsonSerializerOptions { WriteIndented = true })
         };
+    }
+
+    private static string BuildLlmMessageWithVisionContext(string userContent, string visionResult)
+    {
+        return $"{userContent}\n\n" +
+               "[图像识别模型解析结果]\n" +
+               $"{visionResult}\n\n" +
+               "请将上述图像解析结果作为本轮事实依据，与用户文字问题联合推理并给出最终答案。";
+    }
+
+    private static string BuildLlmMessageWithVisionFailure(string userContent, string error)
+    {
+        return $"{userContent}\n\n" +
+               "[图像识别模型解析失败]\n" +
+               $"错误信息：{error}\n\n" +
+               "图片未成功解析。请先向用户说明无法读取图片内容，并引导用户重新上传或提供更清晰图片。";
     }
 
     private bool SyncSearxngUrlIntoMcpConfig(string? searxngUrl)
@@ -1882,14 +1940,24 @@ public partial class MainWindow : Window
             if (!string.IsNullOrEmpty(lastUserContent))
             {
                 // Re-process the last user message
-                await _orchestrator.ProcessUserMessageAsync(lastUserContent, lastUserImages);
-                HandleGetConversations();
+                await RunChatProcessingAsync(lastUserContent, lastUserImages);
             }
         }
         catch (Exception ex)
         {
             LocalLogger.Error("HandleRegenerate error.", ex);
         }
+    }
+
+    private async Task RunChatProcessingAsync(string content, List<AIChat.App.Services.AIProvider.ImageAttachment>? images = null)
+    {
+        if (_orchestrator == null || string.IsNullOrWhiteSpace(content))
+        {
+            return;
+        }
+
+        await Task.Run(() => _orchestrator.ProcessUserMessageAsync(content, images));
+        await Dispatcher.InvokeAsync(HandleGetConversations);
     }
 
     // ─── MCP Management Handlers ──────────────────────────

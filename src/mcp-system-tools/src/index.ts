@@ -631,62 +631,89 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
+public enum EDataFlow {
+  eRender,
+  eCapture,
+  eAll,
+  EDataFlow_enum_count
+}
+
+public enum ERole {
+  eConsole,
+  eMultimedia,
+  eCommunications,
+  ERole_enum_count
+}
+
 [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IAudioEndpointVolume {
-    int _0(); int _1(); int _2(); int _3(); int _4(); int _5(); int _6();
+public interface IAudioEndpointVolume {
+  int RegisterControlChangeNotify(IntPtr pNotify);
+  int UnregisterControlChangeNotify(IntPtr pNotify);
+  int GetChannelCount(out uint channelCount);
+  int SetMasterVolumeLevel(float levelDB, Guid eventContext);
     int SetMasterVolumeLevelScalar(float fLevel, System.Guid pguidEventContext);
-    int _8();
+  int GetMasterVolumeLevel(out float levelDB);
     int GetMasterVolumeLevelScalar(out float pfLevel);
+  int SetChannelVolumeLevel(uint channelNumber, float levelDB, Guid eventContext);
+  int SetChannelVolumeLevelScalar(uint channelNumber, float level, Guid eventContext);
+  int GetChannelVolumeLevel(uint channelNumber, out float levelDB);
+  int GetChannelVolumeLevelScalar(uint channelNumber, out float level);
     int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, System.Guid pguidEventContext);
-    int GetMute(out bool pbMute);
+  int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+  int GetVolumeStepInfo(out uint step, out uint stepCount);
+  int VolumeStepUp(Guid eventContext);
+  int VolumeStepDown(Guid eventContext);
+  int QueryHardwareSupport(out uint hardwareSupportMask);
+  int GetVolumeRange(out float volumeMindB, out float volumeMaxdB, out float volumeIncrementdB);
 }
 
 [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDevice {
-    int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+public interface IMMDevice {
+  int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.Interface)] out IAudioEndpointVolume ppInterface);
 }
 
 [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDeviceEnumerator {
-    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+public interface IMMDeviceEnumerator {
+  int NotImpl1();
+  int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppDevice);
 }
 
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-class MMDeviceEnumeratorComObject { }
+public class MMDeviceEnumeratorComObject { }
 
 public class AudioManager {
     public static IAudioEndpointVolume GetVolumeObject() {
         var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
         IMMDevice device;
-        enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+    Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out device));
         Guid iid = typeof(IAudioEndpointVolume).GUID;
-        object obj;
-        device.Activate(ref iid, 1, IntPtr.Zero, out obj);
-        return (IAudioEndpointVolume)obj;
+    IAudioEndpointVolume obj;
+    Marshal.ThrowExceptionForHR(device.Activate(ref iid, 23, IntPtr.Zero, out obj));
+    return obj;
     }
 
     public static float GetVolume() {
         var vol = GetVolumeObject();
         float level;
-        vol.GetMasterVolumeLevelScalar(out level);
+    Marshal.ThrowExceptionForHR(vol.GetMasterVolumeLevelScalar(out level));
         return level;
     }
 
     public static void SetVolume(float level) {
         var vol = GetVolumeObject();
-        vol.SetMasterVolumeLevelScalar(level, Guid.Empty);
+    Marshal.ThrowExceptionForHR(vol.SetMasterVolumeLevelScalar(level, Guid.Empty));
     }
 
     public static bool GetMute() {
         var vol = GetVolumeObject();
         bool mute;
-        vol.GetMute(out mute);
+    Marshal.ThrowExceptionForHR(vol.GetMute(out mute));
         return mute;
     }
 
     public static void SetMute(bool mute) {
         var vol = GetVolumeObject();
-        vol.SetMute(mute, Guid.Empty);
+    Marshal.ThrowExceptionForHR(vol.SetMute(mute, Guid.Empty));
     }
 }
 "@ -ErrorAction Stop
@@ -700,7 +727,7 @@ public class AudioManager {
 $vol = [AudioManager]::GetVolume()
 $muted = [AudioManager]::GetMute()
 Write-Output "volume=$([Math]::Round($vol * 100))"
-Write-Output "muted=$muted"`;
+Write-Output "muted=$($muted.ToString())"`;
           break;
 
         case "set": {
@@ -832,14 +859,22 @@ else { Write-Output "Warning: Voice '${voice}' not found. Using default." }`;
       let speakLine: string;
 
       if (save) {
-        const resolvedPath = save.replace(/\\/g, "\\\\");
+        const escapedSavePath = save.replace(/'/g, "''");
         outputSetup = `
-$dir = [System.IO.Path]::GetDirectoryName('${resolvedPath}')
+      $outPath = '${escapedSavePath}'
+      if (-not [System.IO.Path]::IsPathRooted($outPath)) { throw "Save path must be absolute: $outPath" }
+      $root = [System.IO.Path]::GetPathRoot($outPath)
+      if (-not $root -or -not (Test-Path $root)) { throw "Drive or root path does not exist: $root" }
+      $dir = [System.IO.Path]::GetDirectoryName($outPath)
 if ($dir -and !(Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-$synth.SetOutputToWaveFile('${resolvedPath}')`;
+      $synth.SetOutputToWaveFile($outPath)`;
         speakLine = `$synth.Speak('${escapedText}')
 $synth.SetOutputToNull()
-Write-Output "Saved speech to: ${save}"`;
+      if (-not (Test-Path $outPath)) { throw "Speech file was not created: $outPath" }
+      $fileInfo = Get-Item $outPath
+      if ($fileInfo.Length -le 0) { throw "Speech file is empty: $outPath" }
+      Write-Output "Saved speech to: $outPath"
+      Write-Output "File size bytes: $($fileInfo.Length)"`;
       } else if (isAsync) {
         speakLine = `$synth.SpeakAsync('${escapedText}') | Out-Null
 Write-Output "Speaking asynchronously..."`;
