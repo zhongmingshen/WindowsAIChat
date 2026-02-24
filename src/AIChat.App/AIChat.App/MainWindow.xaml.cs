@@ -1708,7 +1708,10 @@ public partial class MainWindow : Window
             _floatingManager.Activate(width, monitor);
         }
 
-        LocalLogger.Info("Window restored from tray.");
+        // 互斥：主窗口显示时隐藏气泡球
+        _bubbleWindow?.Hide();
+
+        LocalLogger.Info("Window restored from tray (bubble hidden).");
     }
 
     private void HideToTray()
@@ -1723,7 +1726,14 @@ public partial class MainWindow : Window
         }
 
         Hide();
-        LocalLogger.Info("Window hidden to tray and mode-specific docking released.");
+
+        // 互斥：主窗口隐藏时显示气泡球
+        if (_bubbleWindow != null && !_bubbleWindow.IsVisible)
+        {
+            _bubbleWindow.Show();
+        }
+
+        LocalLogger.Info("Window hidden to tray (bubble shown).");
     }
 
     private void ExitFromTray()
@@ -1743,13 +1753,10 @@ public partial class MainWindow : Window
 
         _bubbleWindow = new BubbleWindow(bubbleSettings);
 
-        // 单击气泡 → 切换主窗口
+        // 单击气泡 → 显示主窗口 + 隐藏气泡（互斥）
         _bubbleWindow.BubbleClicked += () =>
         {
-            if (IsVisible)
-                HideToTray();
-            else
-                ShowFromTray();
+            ShowFromTray(); // ShowFromTray 内部会隐藏气泡
         };
 
         // 右键 → 显示主窗口
@@ -1793,8 +1800,16 @@ public partial class MainWindow : Window
             LocalLogger.Info("BubbleWindow: AI 清理内存请求已发送。");
         };
 
-        _bubbleWindow.Show();
-        LocalLogger.Info("BubbleWindow initialized and shown.");
+        // 互斥：仅在主窗口不可见时才显示气泡球
+        if (!IsVisible)
+        {
+            _bubbleWindow.Show();
+            LocalLogger.Info("BubbleWindow initialized and shown (main window hidden).");
+        }
+        else
+        {
+            LocalLogger.Info("BubbleWindow initialized but hidden (main window visible).");
+        }
     }
 
     // ─── AI 清理提示词 ────────────────────────

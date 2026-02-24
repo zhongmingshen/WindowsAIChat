@@ -65,10 +65,11 @@
 
             <!-- Hide to bubble button -->
             <Button Grid.Column="5" 
-                    Content="🫧" 
+                    Content="◎" 
                     Click="HideToBubble_Click"
                     Style="{DynamicResource TitleBarButton}"
-                    ToolTip="隐藏到气泡"/>
+                    ToolTip="收起到气泡球"
+                    FontSize="16"/>
 
             <!-- Close button -->
             <Button Grid.Column="6" 
