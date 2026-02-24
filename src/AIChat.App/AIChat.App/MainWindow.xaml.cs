@@ -1474,6 +1474,32 @@ public partial class MainWindow : Window
         _bridge?.Send("show_mcp_panel", null);
     }
 
+    private void HideToBubble_Click(object sender, RoutedEventArgs e)
+    {
+        LocalLogger.Info("HideToBubble_Click invoked — hiding to bubble.");
+
+        // 确保气泡球可见
+        if (_bubbleWindow == null)
+        {
+            var settings = _settingsManager?.Settings.Bubble ?? new BubbleSettings();
+            settings.Enabled = true;
+            InitializeBubbleWindow(settings);
+        }
+        else if (!_bubbleWindow.IsVisible)
+        {
+            _bubbleWindow.Show();
+        }
+
+        if (_settingsManager != null)
+        {
+            _settingsManager.Settings.Bubble.Enabled = true;
+            _ = _settingsManager.SaveSettingsAsync();
+        }
+
+        // 隐藏主窗口到托盘
+        HideToTray();
+    }
+
     private void Close_Click(object sender, RoutedEventArgs e)
     {
         LocalLogger.Info("Close_Click invoked — hiding to tray.");
