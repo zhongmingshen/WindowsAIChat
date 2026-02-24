@@ -38,6 +38,7 @@ public class ChatOrchestrator
     private readonly BackgroundTaskManager? _taskManager;
     private readonly WorkflowManager? _workflowManager;
     private readonly WorkflowPlayer? _workflowPlayer;
+    private readonly string? _systemPromptOverride;
     private CancellationTokenSource? _currentCts;
     private bool _forceOfficeRouting;
     private HashSet<string> _temporaryToolBlocklist = new(StringComparer.OrdinalIgnoreCase);
@@ -133,7 +134,8 @@ public class ChatOrchestrator
         DatabaseService? databaseService = null,
         BackgroundTaskManager? taskManager = null,
         WorkflowManager? workflowManager = null,
-        WorkflowPlayer? workflowPlayer = null)
+        WorkflowPlayer? workflowPlayer = null,
+        string? systemPromptOverride = null)
     {
         _aiProvider = aiProvider;
         _mcpManager = mcpManager;
@@ -145,6 +147,9 @@ public class ChatOrchestrator
         _taskManager = taskManager;
         _workflowManager = workflowManager;
         _workflowPlayer = workflowPlayer;
+        _systemPromptOverride = string.IsNullOrWhiteSpace(systemPromptOverride)
+            ? null
+            : systemPromptOverride.Trim();
     }
 
     /// <summary>
@@ -834,7 +839,8 @@ public class ChatOrchestrator
         var messages = new List<ProviderMessage>();
 
         // 系统提示词 + MCP 服务概览
-        var systemContent = SystemPrompt.Get() + "\n\n" + _mcpManager.GenerateToolSummaryPrompt();
+        var baseSystemPrompt = _systemPromptOverride ?? SystemPrompt.Get();
+        var systemContent = baseSystemPrompt + "\n\n" + _mcpManager.GenerateToolSummaryPrompt();
 
         // 注入用户偏好上下文和记忆管理指令
         if (_memoryService != null)

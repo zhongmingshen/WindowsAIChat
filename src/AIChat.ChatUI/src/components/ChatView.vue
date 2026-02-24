@@ -53,8 +53,8 @@
         <ChatInput :isGenerating="isGenerating" @send="sendMessage" @cancel="cancelGeneration" @new-chat="newChat" />
 
         <!-- Settings panel overlay -->
-        <SettingsPanel :visible="showSettings" :config="config" @close="showSettings = false"
-            @save="handleConfigSave" />
+        <SettingsPanel :visible="showSettings" :config="config" @close="showSettings = false" @save="handleConfigSave"
+            @theme-preview="handleThemePreview" />
 
         <!-- MCP management panel overlay -->
         <McpPanel :visible="showMcpPanel" @close="showMcpPanel = false" />
@@ -137,6 +137,7 @@ const {
     respondToolConfirm,
     regenerateMessage,
     downloadExport,
+    applyTheme,
 } = useChat()
 const bridge = useBridge()
 const showSettings = ref(false)
@@ -358,6 +359,10 @@ function onExport(format: 'markdown' | 'json') {
 function handleConfigSave(newConfig: any) {
     Object.assign(config, newConfig)
     bridge.updateConfig(newConfig)
+}
+
+function handleThemePreview(theme: 'light' | 'dark' | 'system') {
+    applyTheme(theme)
 }
 
 function handleRegenerate(messageId: string) {

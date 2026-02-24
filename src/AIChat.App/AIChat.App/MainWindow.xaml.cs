@@ -645,6 +645,7 @@ public partial class MainWindow : Window
         {
             var prompt = promptEl.GetString();
             settings.AI.SystemPromptOverride = string.IsNullOrWhiteSpace(prompt) ? null : prompt;
+            requiresAiRebuild = true;
         }
 
         if (update.TryGetProperty("theme", out var theme))
@@ -818,7 +819,8 @@ public partial class MainWindow : Window
             _databaseService,
             _backgroundTaskManager,
             _workflowManager,
-            _workflowPlayer);
+            _workflowPlayer,
+            _settingsManager.Settings.AI.SystemPromptOverride);
 
         // Sync privacy settings to orchestrator (TASK-0303)
         _orchestrator.SetPrivacySettings(_settingsManager.Settings.Privacy);
@@ -832,6 +834,11 @@ public partial class MainWindow : Window
         {
             _hotkeyManager = new HotkeyManager(this);
             _hotkeyManager.Initialize();
+
+            _hotkeyManager.ClipboardCaptureStateChanged += (capturing) =>
+            {
+                _clipboardMonitor?.SetIgnoreSelfWrite(capturing);
+            };
 
             _hotkeyManager.HotkeyTriggered += OnHotkeyTriggered;
             _hotkeyManager.HotkeyRegistrationFailed += OnHotkeyRegistrationFailed;
@@ -872,6 +879,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
+                    LocalLogger.Warn("Hotkey translate skipped: selected text capture failed or empty selection.");
                     _bridge?.SendHotkeyTriggered(action, null);
                 }
                 break;
@@ -885,6 +893,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
+                    LocalLogger.Warn("Hotkey explain skipped: selected text capture failed or empty selection.");
                     _bridge?.SendHotkeyTriggered(action, null);
                 }
                 break;
@@ -1852,20 +1861,66 @@ public partial class MainWindow : Window
     private const string AutoStartRegistryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartAppName = "AIChat";
 
+    private static string? BuildAutoStartCommand()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var exeCandidates = new[]
+        {
+            Path.Combine(baseDir, "AIChat.App.exe"),
+            Path.Combine(baseDir, "AIChat.exe")
+        };
+
+        var packagedExe = exeCandidates.FirstOrDefault(File.Exists);
+        if (!string.IsNullOrWhiteSpace(packagedExe))
+        {
+            return $"\"{packagedExe}\"";
+        }
+
+        var processPath = Environment.ProcessPath ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+        var entryAssemblyPath = System.Reflection.Assembly.GetEntryAssembly()?.Location;
+
+        if (!string.IsNullOrWhiteSpace(processPath))
+        {
+            var processName = Path.GetFileName(processPath);
+            var isDotnetHost = string.Equals(processName, "dotnet.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(processName, "dotnet", StringComparison.OrdinalIgnoreCase);
+
+            if (isDotnetHost &&
+                !string.IsNullOrWhiteSpace(entryAssemblyPath) &&
+                entryAssemblyPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"\"{processPath}\" \"{entryAssemblyPath}\"";
+            }
+
+            return $"\"{processPath}\"";
+        }
+
+        if (!string.IsNullOrWhiteSpace(entryAssemblyPath))
+        {
+            return $"\"{entryAssemblyPath}\"";
+        }
+
+        return null;
+    }
+
     private static void ApplyStartWithWindows(bool enable)
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(AutoStartRegistryKey, writable: true);
+            using var key = Registry.CurrentUser.CreateSubKey(AutoStartRegistryKey, writable: true);
             if (key == null) return;
 
             if (enable)
             {
-                var exePath = Environment.ProcessPath ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-                if (!string.IsNullOrEmpty(exePath))
+                var command = BuildAutoStartCommand();
+                if (!string.IsNullOrWhiteSpace(command))
                 {
-                    key.SetValue(AutoStartAppName, $"\"{exePath}\"");
-                    LocalLogger.Info($"Auto-start enabled: {exePath}");
+                    key.SetValue(AutoStartAppName, command, RegistryValueKind.String);
+                    LocalLogger.Info($"Auto-start enabled: {command}");
+                }
+                else
+                {
+                    LocalLogger.Warn("Auto-start enable skipped: failed to resolve startup command.");
                 }
             }
             else

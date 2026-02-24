@@ -30,15 +30,13 @@ if "%IS_INTERNAL%"=="0" (
     echo [INFO] 启动目录: %LAUNCH_DIR%
     echo [INFO] 脚本目录: %ROOT%
     echo [INFO] 本次日志文件: !LOG_FILE!
-    echo [INFO] 正在执行脚本并写入日志，请稍候...
+    echo [INFO] 正在执行脚本（实时输出 + 写入日志），请稍候...
 
-    cmd /c ""%~f0" --internal %* >> "!LOG_FILE!" 2>&1"
+    cmd /c ""%~f0" --internal %*" 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath '!LOG_FILE!'; exit $LASTEXITCODE"
     set "SCRIPT_EXIT=%ERRORLEVEL%"
 
     echo.
     echo [INFO] 脚本执行完成，退出码: !SCRIPT_EXIT!
-    echo [INFO] 日志尾部（最近 80 行）：
-    powershell -NoProfile -Command "if (Test-Path -LiteralPath '!LOG_FILE!') { Get-Content -LiteralPath '!LOG_FILE!' -Tail 80 }"
 
     if "%PAUSE_ON_EXIT%"=="1" (
         echo.

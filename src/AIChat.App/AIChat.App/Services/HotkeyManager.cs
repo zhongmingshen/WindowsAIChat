@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
@@ -35,6 +36,12 @@ public class HotkeyManager : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr GetMessageExtraInfo();
 
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
     private const int WM_HOTKEY = 0x0312;
 
     // ─── SendInput structures ────────────────────────────
@@ -65,6 +72,10 @@ public class HotkeyManager : IDisposable
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const ushort VK_CONTROL = 0x11;
     private const ushort VK_C = 0x43;
+    private const int VK_SHIFT = 0x10;
+    private const int VK_MENU = 0x12; // Alt
+    private const int VK_LWIN = 0x5B;
+    private const int VK_RWIN = 0x5C;
 
     // ─── Win32 modifier constants ────────────────────────
     private const uint MOD_ALT = 0x0001;
@@ -91,6 +102,12 @@ public class HotkeyManager : IDisposable
     /// Parameters: action name, key combination description, error message.
     /// </summary>
     public event Action<string, string, string>? HotkeyRegistrationFailed;
+
+    /// <summary>
+    /// Optional hook to temporarily suppress clipboard monitor side effects
+    /// while hotkey selected-text capture is running.
+    /// </summary>
+    public Action<bool>? ClipboardCaptureStateChanged;
 
     public HotkeyManager(Window window)
     {
@@ -185,32 +202,135 @@ public class HotkeyManager : IDisposable
     {
         try
         {
+            ClipboardCaptureStateChanged?.Invoke(true);
+
             // Save original clipboard content
             System.Windows.IDataObject? originalClipboardData = null;
+            string? originalClipboardText = null;
+            uint clipboardSeqBefore = 0;
+
             _window.Dispatcher.Invoke(() =>
             {
-                originalClipboardData = System.Windows.Clipboard.GetDataObject();
-                System.Windows.Clipboard.Clear();
+                originalClipboardData = TryGetClipboardDataObjectSafe();
+                originalClipboardText = TryReadClipboardTextSafe();
+                clipboardSeqBefore = GetClipboardSequenceNumber();
+                TryClearClipboardSafe();
             });
+
+            // Important: global hotkey callbacks may arrive while user modifiers are still pressed.
+            // If we send Ctrl+C too early, it can become Ctrl+Alt+C / Ctrl+Shift+C and fail to copy.
+            await WaitForModifierKeysReleaseAsync();
 
             // Simulate Ctrl+C using SendInput
             SimulateCtrlC();
 
-            // Wait for clipboard to update
-            await Task.Delay(150);
-
-            // Read new clipboard content
+            // Poll clipboard for updated text (retry for slower apps / busy clipboard)
             string? selectedText = null;
-            _window.Dispatcher.Invoke(() =>
+            const int maxAttempts = 8;
+            for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
-                if (System.Windows.Clipboard.ContainsText())
+                await Task.Delay(attempt == 0 ? 120 : 80);
+
+                var candidate = _window.Dispatcher.Invoke(() => TryReadClipboardTextSafe());
+                if (string.IsNullOrWhiteSpace(candidate))
                 {
-                    selectedText = System.Windows.Clipboard.GetText();
+                    continue;
                 }
-            });
+
+                var seqNow = _window.Dispatcher.Invoke(GetClipboardSequenceNumber);
+                var clipboardChanged = seqNow != clipboardSeqBefore;
+                var textChanged = !string.Equals(candidate, originalClipboardText, StringComparison.Ordinal);
+
+                if (clipboardChanged || textChanged)
+                {
+                    selectedText = candidate;
+                    break;
+                }
+
+                // Some apps may delay sequence update; if we already got non-empty text,
+                // keep it as a best-effort fallback on the last attempt.
+                if (attempt == maxAttempts - 1)
+                {
+                    selectedText = candidate;
+                }
+            }
 
             // Restore original clipboard content
             _window.Dispatcher.Invoke(() =>
+            {
+                TryRestoreClipboardDataSafe(originalClipboardData);
+            });
+
+            if (string.IsNullOrWhiteSpace(selectedText))
+            {
+                LocalLogger.Debug("HotkeyManager: selected text capture timeout or clipboard unchanged after Ctrl+C.");
+            }
+
+            return string.IsNullOrWhiteSpace(selectedText) ? null : selectedText;
+        }
+        catch (Exception ex)
+        {
+            LocalLogger.Error("HotkeyManager: GetSelectedTextAsync failed.", ex);
+            return null;
+        }
+        finally
+        {
+            ClipboardCaptureStateChanged?.Invoke(false);
+        }
+    }
+
+    private static System.Windows.IDataObject? TryGetClipboardDataObjectSafe(int retries = 4, int delayMs = 40)
+    {
+        for (var i = 0; i < retries; i++)
+        {
+            try
+            {
+                return System.Windows.Clipboard.GetDataObject();
+            }
+            catch (Exception ex)
+            {
+                if (i == retries - 1)
+                {
+                    LocalLogger.Debug($"HotkeyManager: GetDataObject failed after retries: {ex.Message}");
+                }
+                Thread.Sleep(delayMs);
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryReadClipboardTextSafe(int retries = 4, int delayMs = 40)
+    {
+        for (var i = 0; i < retries; i++)
+        {
+            try
+            {
+                if (System.Windows.Clipboard.ContainsText())
+                {
+                    return System.Windows.Clipboard.GetText();
+                }
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                if (i == retries - 1)
+                {
+                    LocalLogger.Debug($"HotkeyManager: Read clipboard text failed after retries: {ex.Message}");
+                }
+                Thread.Sleep(delayMs);
+            }
+        }
+
+        return null;
+    }
+
+    private static void TryRestoreClipboardDataSafe(System.Windows.IDataObject? originalClipboardData, int retries = 4, int delayMs = 40)
+    {
+        for (var i = 0; i < retries; i++)
+        {
+            try
             {
                 if (originalClipboardData != null)
                 {
@@ -220,15 +340,60 @@ public class HotkeyManager : IDisposable
                 {
                     System.Windows.Clipboard.Clear();
                 }
-            });
 
-            return string.IsNullOrWhiteSpace(selectedText) ? null : selectedText;
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (i == retries - 1)
+                {
+                    LocalLogger.Debug($"HotkeyManager: Restore clipboard failed after retries: {ex.Message}");
+                }
+                Thread.Sleep(delayMs);
+            }
         }
-        catch (Exception ex)
+    }
+
+    private static void TryClearClipboardSafe(int retries = 4, int delayMs = 40)
+    {
+        for (var i = 0; i < retries; i++)
         {
-            LocalLogger.Error("HotkeyManager: GetSelectedTextAsync failed.", ex);
-            return null;
+            try
+            {
+                System.Windows.Clipboard.Clear();
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (i == retries - 1)
+                {
+                    LocalLogger.Debug($"HotkeyManager: Clear clipboard failed after retries: {ex.Message}");
+                }
+                Thread.Sleep(delayMs);
+            }
         }
+    }
+
+    private static async Task WaitForModifierKeysReleaseAsync(int timeoutMs = 350)
+    {
+        var start = Environment.TickCount;
+        while (Environment.TickCount - start < timeoutMs)
+        {
+            if (!IsModifierPressed(VK_SHIFT) &&
+                !IsModifierPressed(VK_MENU) &&
+                !IsModifierPressed(VK_LWIN) &&
+                !IsModifierPressed(VK_RWIN))
+            {
+                return;
+            }
+
+            await Task.Delay(15);
+        }
+    }
+
+    private static bool IsModifierPressed(int vKey)
+    {
+        return (GetAsyncKeyState(vKey) & 0x8000) != 0;
     }
 
     // ─── Private methods ─────────────────────────────────

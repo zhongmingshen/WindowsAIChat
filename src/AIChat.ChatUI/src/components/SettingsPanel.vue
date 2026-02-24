@@ -117,15 +117,15 @@
                             <label class="field-label">主题</label>
                             <div class="theme-toggle">
                                 <button :class="['theme-btn', { active: localConfig.theme === 'system' }]"
-                                    @click="localConfig.theme = 'system'">
+                                    @click="setTheme('system')">
                                     ◐ 跟随系统
                                 </button>
                                 <button :class="['theme-btn', { active: localConfig.theme === 'light' }]"
-                                    @click="localConfig.theme = 'light'">
+                                    @click="setTheme('light')">
                                     ☀ 浅色
                                 </button>
                                 <button :class="['theme-btn', { active: localConfig.theme === 'dark' }]"
-                                    @click="localConfig.theme = 'dark'">
+                                    @click="setTheme('dark')">
                                     ☾ 深色
                                 </button>
                             </div>
@@ -231,6 +231,7 @@ const props = defineProps<{
 const emit = defineEmits<{
     close: []
     save: [config: AppConfig]
+    'theme-preview': [theme: AppConfig['theme']]
 }>()
 
 const localConfig = reactive<AppConfig>({
@@ -302,6 +303,11 @@ const visionProviderOptions = computed(() => {
 })
 
 const visionModelOptions = computed(() => selectedVisionPreset.value?.models ?? [])
+
+function setTheme(theme: AppConfig['theme']) {
+    localConfig.theme = theme
+    emit('theme-preview', theme)
+}
 
 function onProviderChange() {
     const preset = selectedProviderPreset.value
