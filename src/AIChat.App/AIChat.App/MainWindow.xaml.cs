@@ -46,6 +46,7 @@ public partial class MainWindow : Window
     private bool _isShuttingDown;
     private bool _reallyClosing;
     private Forms.NotifyIcon? _notifyIcon;
+    private BubbleWindow? _bubbleWindow;
 
     private readonly string _runtimeBasePath;
     private readonly string _configBasePath;
@@ -247,6 +248,9 @@ public partial class MainWindow : Window
 
             // ─── System Tray Icon ────────────────────────
             InitializeNotifyIcon();
+
+            // ─── Bubble Window (悬浮气泡球) ────────────────────────
+            InitializeBubbleWindow(settings.Bubble);
 
             // ─── Start Minimized ────────────────────────
             if (settings.Sidebar.StartMinimized)
@@ -1500,6 +1504,9 @@ public partial class MainWindow : Window
             _workflowMiniControlWindow?.Close();
             _workflowMiniControlWindow = null;
 
+            _bubbleWindow?.Close();
+            _bubbleWindow = null;
+
             _hotkeyManager?.Dispose();
             _hotkeyManager = null;
 
@@ -1573,6 +1580,13 @@ public partial class MainWindow : Window
             _ = TogglePrivacyModeAsync(!current);
         });
         contextMenu.Items.Add(_privacyMenuItem);
+        contextMenu.Items.Add(new Forms.ToolStripSeparator());
+
+        // 气泡球显示/隐藏
+        var bubbleMenuItem = new Forms.ToolStripMenuItem(
+            _bubbleWindow?.IsVisible == true ? "🫧 隐藏气泡球" : "🫧 显示气泡球");
+        bubbleMenuItem.Click += (_, _) => Dispatcher.Invoke(ToggleBubbleVisibility);
+        contextMenu.Items.Add(bubbleMenuItem);
         contextMenu.Items.Add(new Forms.ToolStripSeparator());
 
         contextMenu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(ExitFromTray));
@@ -1690,6 +1704,137 @@ public partial class MainWindow : Window
     {
         _reallyClosing = true;
         Close();
+    }
+
+    // ─── Bubble Window (悬浮气泡球) ────────────────────────
+
+    /// <summary>
+    /// 初始化悬浮气泡球窗口。
+    /// </summary>
+    private void InitializeBubbleWindow(BubbleSettings bubbleSettings)
+    {
+        if (!bubbleSettings.Enabled) return;
+
+        _bubbleWindow = new BubbleWindow(bubbleSettings);
+
+        // 单击气泡 → 切换主窗口
+        _bubbleWindow.BubbleClicked += () =>
+        {
+            if (IsVisible)
+                HideToTray();
+            else
+                ShowFromTray();
+        };
+
+        // 右键 → 显示主窗口
+        _bubbleWindow.ShowMainRequested += () => ShowFromTray();
+
+        // 右键 → 隐藏气泡
+        _bubbleWindow.HideBubbleRequested += () =>
+        {
+            _bubbleWindow.Hide();
+            if (_settingsManager != null)
+            {
+                _settingsManager.Settings.Bubble.Enabled = false;
+                _ = _settingsManager.SaveSettingsAsync();
+            }
+        };
+
+        // 位置变化 → 持久化
+        _bubbleWindow.PositionChanged += (x, y) =>
+        {
+            if (_settingsManager != null)
+            {
+                _settingsManager.Settings.Bubble.X = x;
+                _settingsManager.Settings.Bubble.Y = y;
+                _ = _settingsManager.SaveSettingsAsync();
+            }
+        };
+
+        // AI 一键清理垃圾文件
+        _bubbleWindow.CleanTrashRequested += () =>
+        {
+            ShowFromTray();
+            _ = RunChatProcessingAsync(CleanTrashAIPrompt);
+            LocalLogger.Info("BubbleWindow: AI 清理垃圾文件请求已发送。");
+        };
+
+        // AI 一键清理内存
+        _bubbleWindow.CleanMemoryRequested += () =>
+        {
+            ShowFromTray();
+            _ = RunChatProcessingAsync(CleanMemoryAIPrompt);
+            LocalLogger.Info("BubbleWindow: AI 清理内存请求已发送。");
+        };
+
+        _bubbleWindow.Show();
+        LocalLogger.Info("BubbleWindow initialized and shown.");
+    }
+
+    // ─── AI 清理提示词 ────────────────────────
+
+    /// <summary>AI 一键清理垃圾文件的提示词。</summary>
+    private const string CleanTrashAIPrompt =
+        "请帮我执行一键清理垃圾文件操作，要求如下：\n\n" +
+        "1. 扫描以下目录中的临时文件和缓存：\n" +
+        "   - 用户临时目录（%TEMP%）\n" +
+        "   - 系统临时目录（C:\\Windows\\Temp）\n" +
+        "   - 浏览器缓存（Chrome、Edge、Firefox）\n" +
+        "   - Windows Update 缓存（C:\\Windows\\SoftwareDistribution\\Download）\n" +
+        "   - Windows Prefetch 缓存\n" +
+        "   - 其他你认为可以安全清理的临时文件\n\n" +
+        "2. 清理策略（非常重要）：\n" +
+        "   - 【非关键文件】如 .tmp、.log、缓存文件等：直接静默删除到回收站，无需逐个确认\n" +
+        "   - 【关键或可疑文件】如不确定是否安全删除的文件：必须通过 window-manager 的通知功能弹出确认，让用户选择是否删除\n" +
+        "   - 所有删除操作必须使用 file_delete 工具（会自动移入回收站），绝对不要使用 PowerShell 的 Remove-Item 直接删除\n\n" +
+        "3. 操作完成后：\n" +
+        "   - 汇总报告删除了多少文件、释放了多少空间\n" +
+        "   - 提醒用户：「已清理的文件暂存在回收站中，确认无误后可手动清空回收站以彻底释放空间」\n\n" +
+        "请现在开始执行。";
+
+    /// <summary>AI 一键清理内存的提示词。</summary>
+    private const string CleanMemoryAIPrompt =
+        "请帮我执行一键清理内存操作，要求如下：\n\n" +
+        "1. 使用 PowerShell 执行以下内存清理步骤：\n" +
+        "   - 先获取当前系统总内存和可用内存（清理前的基线数据）\n" +
+        "   - 调用 [System.GC]::Collect() 强制 .NET 垃圾回收\n" +
+        "   - 使用 EmptyWorkingSet API 释放进程工作集（遍历所有可访问的进程）\n" +
+        "   - 再次获取可用内存（清理后的数据）\n\n" +
+        "2. 清理策略：\n" +
+        "   - 内存清理不涉及文件删除，无需用户确认，直接执行即可\n" +
+        "   - 不要结束任何用户进程，只释放工作集内存\n\n" +
+        "3. 操作完成后：\n" +
+        "   - 汇总报告：清理前可用内存、清理后可用内存、释放了多少 MB\n" +
+        "   - 如果释放效果不明显，建议用户关闭不需要的大型应用程序\n\n" +
+        "请现在开始执行。";
+
+
+    /// <summary>
+    /// 切换气泡球显示/隐藏。
+    /// </summary>
+    private void ToggleBubbleVisibility()
+    {
+        if (_bubbleWindow == null)
+        {
+            // 如果还没创建，则创建并显示
+            var settings = _settingsManager?.Settings.Bubble ?? new BubbleSettings();
+            settings.Enabled = true;
+            InitializeBubbleWindow(settings);
+        }
+        else if (_bubbleWindow.IsVisible)
+        {
+            _bubbleWindow.Hide();
+        }
+        else
+        {
+            _bubbleWindow.Show();
+        }
+
+        if (_settingsManager != null)
+        {
+            _settingsManager.Settings.Bubble.Enabled = _bubbleWindow?.IsVisible == true;
+            _ = _settingsManager.SaveSettingsAsync();
+        }
     }
 
     // ─── Privacy Mode (TASK-0303) ────────────────────────

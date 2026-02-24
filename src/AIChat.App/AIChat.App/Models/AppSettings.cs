@@ -19,6 +19,9 @@ public class AppSettings
 
     [JsonPropertyName("privacy")]
     public PrivacySettings Privacy { get; set; } = new();
+
+    [JsonPropertyName("bubble")]
+    public BubbleSettings Bubble { get; set; } = new();
 }
 
 public class AISettings
@@ -162,4 +165,36 @@ public class PrivacySettings
         "ocr_extract", "vision_analyze", "ui_inspect",
         "browser_screenshot", "browser_extract"
     };
+}
+
+// ─── Bubble Settings (悬浮气泡球) ────────────
+
+public class BubbleSettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>气泡 X 坐标，-1 表示使用默认位置（右下角）</summary>
+    [JsonPropertyName("x")]
+    public double X { get; set; } = -1;
+
+    /// <summary>气泡 Y 坐标，-1 表示使用默认位置（右下角）</summary>
+    [JsonPropertyName("y")]
+    public double Y { get; set; } = -1;
+
+    /// <summary>气泡直径（像素）</summary>
+    [JsonPropertyName("size")]
+    public int Size { get; set; } = 56;
+
+    /// <summary>自定义图标路径（支持 .png/.ico/.svg/.gif）</summary>
+    [JsonPropertyName("iconPath")]
+    public string IconPath { get; set; } = "";
+
+    /// <summary>气泡透明度 0.0 ~ 1.0</summary>
+    [JsonPropertyName("opacity")]
+    public double Opacity { get; set; } = 0.9;
+
+    /// <summary>是否启用呼吸灯动画</summary>
+    [JsonPropertyName("enableAnimation")]
+    public bool EnableAnimation { get; set; } = true;
 }

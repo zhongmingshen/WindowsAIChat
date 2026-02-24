@@ -1,0 +1,97 @@
+<Window x:Class="AIChat.App.BubbleWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        SizeToContent="WidthAndHeight"
+        MouseLeftButtonDown="Bubble_MouseLeftButtonDown"
+        MouseLeftButtonUp="Bubble_MouseLeftButtonUp"
+        MouseRightButtonUp="Bubble_MouseRightButtonUp">
+
+    <Window.Resources>
+        <!-- 呼吸灯动画 Storyboard -->
+        <Storyboard x:Key="BreathingAnimation" RepeatBehavior="Forever" AutoReverse="True">
+            <DoubleAnimation
+                Storyboard.TargetName="BubbleBorder"
+                Storyboard.TargetProperty="Opacity"
+                From="0.75" To="1.0"
+                Duration="0:0:2"
+                EasingFunction="{StaticResource EaseInOut}" />
+            <DoubleAnimation
+                Storyboard.TargetName="GlowEffect"
+                Storyboard.TargetProperty="Opacity"
+                From="0.0" To="0.6"
+                Duration="0:0:2"
+                EasingFunction="{StaticResource EaseInOut}" />
+        </Storyboard>
+
+        <QuadraticEase x:Key="EaseInOut" EasingMode="EaseInOut" />
+    </Window.Resources>
+
+    <Grid x:Name="RootGrid" Width="56" Height="56">
+        <!-- 外发光效果 -->
+        <Ellipse x:Name="GlowEffect"
+                 Width="62" Height="62"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center"
+                 Opacity="0">
+            <Ellipse.Fill>
+                <RadialGradientBrush>
+                    <GradientStop Color="#663B82F6" Offset="0.5" />
+                    <GradientStop Color="#003B82F6" Offset="1.0" />
+                </RadialGradientBrush>
+            </Ellipse.Fill>
+        </Ellipse>
+
+        <!-- 主气泡圆形 -->
+        <Border x:Name="BubbleBorder"
+                Width="56" Height="56"
+                CornerRadius="28"
+                Cursor="Hand"
+                ClipToBounds="True">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#3B82F6" Offset="0" />
+                    <GradientStop Color="#1D4ED8" Offset="1" />
+                </LinearGradientBrush>
+            </Border.Background>
+            <Border.Effect>
+                <DropShadowEffect Color="#1D4ED8"
+                                  BlurRadius="12"
+                                  ShadowDepth="2"
+                                  Opacity="0.5" />
+            </Border.Effect>
+
+            <Grid>
+                <!-- 默认图标 (AI 文字) -->
+                <TextBlock x:Name="DefaultIcon"
+                           Text="✦"
+                           FontSize="22"
+                           Foreground="White"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           FontWeight="Bold" />
+
+                <!-- 自定义图标 (Image) -->
+                <Image x:Name="CustomIcon"
+                       Stretch="UniformToFill"
+                       Margin="8"
+                       Visibility="Collapsed"
+                       RenderOptions.BitmapScalingMode="HighQuality" />
+
+                <!-- 自定义 GIF 动图 (MediaElement) -->
+                <MediaElement x:Name="GifIcon"
+                              LoadedBehavior="Play"
+                              UnloadedBehavior="Manual"
+                              Stretch="UniformToFill"
+                              Margin="8"
+                              Visibility="Collapsed"
+                              IsMuted="True" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
