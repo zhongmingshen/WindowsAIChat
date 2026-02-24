@@ -52,6 +52,7 @@ Desktop.ini
 # Runtime files
 # =========================
 logs/
+config/
 *.log
 test/
 
